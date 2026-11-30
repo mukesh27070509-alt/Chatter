@@ -8,10 +8,15 @@ fs.mkdirSync(uploadDir, { recursive: true });
 const PORT = process.env.PORT || 3000;
 const streams = new Map(); // user -> Set(res)
 const queue = new Map();   // user -> [event] waiting for the user to come online
-const owners = new Map();  // user -> secret key (first app to use a name owns it)
+const usersFile = path.join(__dirname, 'users.json');
+let users = {};
+try { users = JSON.parse(fs.readFileSync(usersFile, 'utf8')); } catch (_) { users = {}; }
+const saveUsers = () => fs.writeFileSync(usersFile, JSON.stringify(users, null, 2), { mode: 0o600 });
+const tokenHash = token => crypto.createHash('sha256').update(String(token)).digest('hex');
+const passwordHash = (password, salt) => crypto.scryptSync(password, salt, 64).toString('hex');
 let seq = 0;
 const norm = s => String(s || '').toLowerCase().replace(/^@/, '').replace(/[^a-z0-9_.-]/g, '').slice(0, 32);
-const auth = (u, k) => { if (!u || !k) return false; const o = owners.get(u); if (!o) { owners.set(u, k); return true; } return o === k; };
+const auth = (u, k) => { if (!u || !k || !users[u]) return false; const a = Buffer.from(users[u].tokenHash || ''), b = Buffer.from(tokenHash(k)); return a.length === b.length && crypto.timingSafeEqual(a, b); };
 const push = (res, m) => res.write('data: ' + JSON.stringify(m) + '\n\n');
 const json = (res, code, obj) => { res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(obj)); };
 const deliver = (to, m) => {
@@ -28,6 +33,29 @@ const readJson = (req, res, cb) => {
 
 http.createServer((req, res) => {
   const u = new URL(req.url, 'http://x');
+  if ((u.pathname === '/register' || u.pathname === '/login') && req.method === 'POST') {
+    return readJson(req, res, j => {
+      const username = norm(j.username);
+      const password = String(j.password || '');
+      if (!/^[a-z0-9_.-]{3,32}$/.test(username)) return json(res, 400, { error: 'Username must be 3–32 characters (letters, numbers, . _ -).' });
+      if (password.length < 8 || password.length > 128) return json(res, 400, { error: 'Password must be 8–128 characters.' });
+      if (u.pathname === '/register') {
+        if (users[username]) return json(res, 409, { error: 'That username is already registered.' });
+        const salt = crypto.randomBytes(16).toString('hex');
+        users[username] = { salt, passwordHash: passwordHash(password, salt), tokenHash: '' };
+      } else {
+        const account = users[username];
+        if (!account) return json(res, 401, { error: 'Incorrect username or password.' });
+        const actual = Buffer.from(passwordHash(password, account.salt), 'hex');
+        const expected = Buffer.from(account.passwordHash, 'hex');
+        if (actual.length !== expected.length || !crypto.timingSafeEqual(actual, expected)) return json(res, 401, { error: 'Incorrect username or password.' });
+      }
+      const token = crypto.randomBytes(32).toString('hex');
+      users[username].tokenHash = tokenHash(token);
+      try { saveUsers(); } catch (_) { return json(res, 500, { error: 'Could not save account. Check server storage permissions.' }); }
+      return json(res, 200, { ok: true, username, token });
+    });
+  }
   if (u.pathname === '/stream') {
     const user = norm(u.searchParams.get('user'));
     if (!auth(user, u.searchParams.get('key'))) return json(res, 403, { error: 'Username taken' });

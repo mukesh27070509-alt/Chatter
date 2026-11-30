@@ -217,7 +217,33 @@ object Online {
     /** Secret generated once per install; stops other people from taking your username. */
     fun key(ctx: Context): String = sp(ctx).getString("key", null)
         ?: java.util.UUID.randomUUID().toString().also { sp(ctx).edit().putString("key", it).apply() }
-    fun configured(ctx: Context) = server(ctx).isNotEmpty() && user(ctx).isNotEmpty()
+    fun authenticated(ctx: Context) = get(ctx, "session") == "1" && user(ctx).isNotEmpty() && get(ctx, "key").isNotEmpty()
+    fun signOut(ctx: Context) { set(ctx, "session", ""); set(ctx, "key", "") }
+    fun configured(ctx: Context) = authenticated(ctx) && server(ctx).isNotEmpty()
+
+    fun authenticate(ctx: Context, register: Boolean, username: String, password: String, callback: (Boolean, String) -> Unit) {
+        val app = ctx.applicationContext
+        Thread {
+            var ok = false
+            var message = "Couldn't connect to Chatter server."
+            try {
+                val endpoint = URL(server(app) + if (register) "/register" else "/login").openConnection() as HttpURLConnection
+                endpoint.requestMethod = "POST"; endpoint.connectTimeout = 20000; endpoint.readTimeout = 20000; endpoint.doOutput = true
+                endpoint.setRequestProperty("Content-Type", "application/json")
+                val payload = JSONObject().put("username", username.trim()).put("password", password)
+                endpoint.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
+                val code = endpoint.responseCode
+                val raw = (if (code in 200..299) endpoint.inputStream else endpoint.errorStream).bufferedReader().use { it.readText() }
+                val result = JSONObject(raw)
+                if (code in 200..299 && result.optBoolean("ok")) {
+                    set(app, "user", result.getString("username")); set(app, "key", result.getString("token")); set(app, "session", "1")
+                    ok = true; message = "Welcome to Chatter, @${result.getString("username")}."
+                } else message = result.optString("error", "Authentication failed.")
+                endpoint.disconnect()
+            } catch (e: Exception) { message = e.message ?: message }
+            Handler(Looper.getMainLooper()).post { callback(ok, message) }
+        }.start()
+    }
 }
 
 data class Contact(val name: String, val number: String)

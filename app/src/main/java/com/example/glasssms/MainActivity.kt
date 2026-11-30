@@ -35,6 +35,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -349,13 +351,15 @@ fun App() {
     val act = ctx as Activity
     val dark = isSystemInDarkTheme()
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { Store.tick++ }
+    var signedIn by remember { mutableStateOf(Online.authenticated(ctx)) }
     LaunchedEffect(Unit) {
         Prefs.load(ctx)
         launcher.launch(buildList {
             add(Manifest.permission.SEND_SMS); add(Manifest.permission.RECEIVE_SMS); add(Manifest.permission.READ_CONTACTS)
             if (Build.VERSION.SDK_INT >= 33) add(Manifest.permission.POST_NOTIFICATIONS)
         }.toTypedArray())
-        startOnline(ctx)
+        signedIn = Online.authenticated(ctx)
+        if (signedIn) startOnline(ctx)
     }
     LaunchedEffect(Prefs.wall, dark) {
         if (Prefs.wall == "system") {
@@ -385,12 +389,16 @@ fun App() {
             Box(Modifier.fillMaxSize().blur(blurR)) {
                 Box(Modifier.fillMaxSize().then(lensMod)) {
                     Backdrop()
-                    AnimatedContent(open, label = "nav", transitionSpec = {
-                        val fwd = targetState != null
-                        val sp = spring<IntOffset>(Spring.DampingRatioLowBouncy, Spring.StiffnessMedium)
-                        (slideInHorizontally(sp) { if (fwd) it else -it / 3 } + fadeIn()) togetherWith
-                            (slideOutHorizontally(sp) { if (fwd) -it / 3 else it } + fadeOut())
-                    }) { o -> if (o == null) Threads({ open = it }, { showSettings = true }) else Chat(o) { open = null } }
+                    if (!signedIn) {
+                        LoginRegisterScreen { signedIn = true; startOnline(ctx, kick = true) }
+                    } else {
+                        AnimatedContent(open, label = "nav", transitionSpec = {
+                            val fwd = targetState != null
+                            val sp = spring<IntOffset>(Spring.DampingRatioLowBouncy, Spring.StiffnessMedium)
+                            (slideInHorizontally(sp) { if (fwd) it else -it / 3 } + fadeIn()) togetherWith
+                                (slideOutHorizontally(sp) { if (fwd) -it / 3 else it } + fadeOut())
+                        }) { o -> if (o == null) Threads({ open = it }, { showSettings = true }) else Chat(o) { open = null } }
+                    }
                 }
             }
             Box(Modifier.fillMaxSize().background(Color.Black.copy(dim)))
@@ -399,7 +407,48 @@ fun App() {
             SheetHost(Overlay.sheet) { Overlay.sheet = null }
             AnimatedVisibility(showSettings,
                 enter = fadeIn() + scaleIn(spring(Spring.DampingRatioMediumBouncy, Spring.StiffnessMediumLow), initialScale = .8f),
-                exit = fadeOut() + scaleOut(targetScale = .9f)) { SettingsPanel { closeSettings() } }
+                exit = fadeOut() + scaleOut(targetScale = .9f)) { SettingsPanel(onClose = { closeSettings() }, onSignOut = { closeSettings(); Online.signOut(ctx); signedIn = false }) }
+        }
+    }
+}
+
+// ---------- account entry: username + password, backed by the relay server ----------
+@Composable
+fun LoginRegisterScreen(onSuccess: () -> Unit) {
+    val ctx = LocalContext.current
+    var register by remember { mutableStateOf(false) }
+    var username by remember { mutableStateOf(Online.get(ctx, "user")) }
+    var password by remember { mutableStateOf("") }
+    var server by remember { mutableStateOf(Online.get(ctx, "server").ifBlank { Online.DEFAULT_SERVER }) }
+    var busy by remember { mutableStateOf(false) }
+    var notice by remember { mutableStateOf("") }
+    Column(Modifier.fillMaxSize().imePadding().padding(horizontal = 26.dp), verticalArrangement = Arrangement.Center) {
+        Column(Modifier.fillMaxWidth().glass(RoundedCornerShape(30.dp)).padding(24.dp)) {
+            Text("Chatter", size = 32.sp, weight = FontWeight.Bold)
+            Text(if (register) "Create your account" else "Welcome back", Modifier.padding(top = 4.dp, bottom = 22.dp), 15.sp, alpha = .7f)
+            GlassField(username, { username = it }, "Username", Modifier.fillMaxWidth())
+            Spacer(Modifier.height(10.dp))
+            Box(Modifier.fillMaxWidth().glass(RoundedCornerShape(26.dp)).padding(horizontal = 18.dp, vertical = 13.dp)) {
+                if (password.isEmpty()) Text("Password", alpha = .5f)
+                BasicTextField(password, { password = it }, modifier = Modifier.fillMaxWidth(),
+                    textStyle = TextStyle(color = ink(), fontSize = 16.sp), cursorBrush = SolidColor(ink()),
+                    visualTransformation = PasswordVisualTransformation(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, capitalization = KeyboardCapitalization.None))
+            }
+            Spacer(Modifier.height(10.dp))
+            GlassField(server, { server = it.trim(); Online.set(ctx, "server", it.trim()) }, "Server URL", Modifier.fillMaxWidth())
+            if (notice.isNotBlank()) Text(notice, Modifier.padding(top = 10.dp), 12.sp, alpha = .85f)
+            Spacer(Modifier.height(16.dp))
+            Box(Modifier.fillMaxWidth().height(50.dp).glassButton(RoundedCornerShape(18.dp), Color(0xFF40C4FF), lens = false) {
+                if (busy) return@glassButton
+                val clean = Online.norm(username)
+                if (clean.length < 3 || password.length < 8) { notice = "Use a 3–32 character username and a password of at least 8 characters."; return@glassButton }
+                if (!server.startsWith("https://") && !server.startsWith("http://")) { notice = "Enter a valid server URL."; return@glassButton }
+                Online.set(ctx, "server", server.trimEnd('/')); busy = true; notice = "Connecting…"
+                Online.authenticate(ctx, register, clean, password) { ok, msg -> busy = false; notice = msg; if (ok) onSuccess() }
+            }, Alignment.Center) { Text(if (busy) "Please wait…" else if (register) "Create account" else "Log in", size = 16.sp, weight = FontWeight.Bold) }
+            Text(if (register) "Already registered? Log in" else "New to Chatter? Create an account",
+                Modifier.fillMaxWidth().padding(top = 17.dp).springClick { register = !register; notice = "" }, 13.sp, alpha = .85f)
+            Text("Passwords are securely hashed on the server. Never share your password.", Modifier.padding(top = 14.dp), 11.sp, alpha = .55f)
         }
     }
 }
@@ -528,13 +577,9 @@ fun Chat(initial: String, onBack: () -> Unit) {
         if (ch == 1 && !to.startsWith("@")) to = "@" + Online.norm(to)
         picked = true
         val typed = text.trim()
-        val quoted = replyTo
-        val quotedBody = quoted?.body?.let { q ->
-            if (q.startsWith("CHATTER_MEDIA:")) runCatching { "Attachment: " + JSONObject(q.removePrefix("CHATTER_MEDIA:")).optString("name", "Media") }.getOrDefault("Attachment") else q
-        }.orEmpty()
-        val body = if (quoted != null) "↪ ${if (quoted.sent) "You" else (Contacts.name(ctx, to) ?: to)}: ${quotedBody.take(160)}\n$typed" else typed
+        // Keep the quoted message in the composer preview only; never duplicate its text in the sent bubble.
         text = ""; replyTo = null
-        if (to.startsWith("@")) Store.sendOnline(ctx, to, body) else Store.send(ctx, to.trim(), body)
+        if (to.startsWith("@")) Store.sendOnline(ctx, to, typed) else Store.send(ctx, to.trim(), typed)
         scope.launch { st.animateScrollToItem(0) }
     }
 
@@ -690,7 +735,7 @@ fun Bubble(m: Msg, fresh: Boolean, modifier: Modifier, onLong: () -> Unit) {
 
 // ---------- settings ----------
 @Composable
-fun SettingsPanel(onClose: () -> Unit) {
+fun SettingsPanel(onClose: () -> Unit, onSignOut: () -> Unit) {
     val ctx = LocalContext.current
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
         if (uri != null) runCatching {
@@ -722,14 +767,12 @@ fun SettingsPanel(onClose: () -> Unit) {
             Option("Choose a photo…", Prefs.wall == "custom") {
                 picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
             }
-            Text("Online messages", Modifier.padding(top = 22.dp), 18.sp, FontWeight.Bold)
-            Text("Chat with other Chatter users over the internet using just a username. No phone number or sign-up.",
-                Modifier.padding(top = 2.dp, bottom = 8.dp), 12.sp, alpha = .6f)
+            Text("Online account", Modifier.padding(top = 22.dp), 18.sp, FontWeight.Bold)
+            Text("Signed in as @${Online.user(ctx)}", Modifier.padding(top = 4.dp, bottom = 8.dp), 13.sp, alpha = .7f)
             var srv by remember { mutableStateOf(Online.get(ctx, "server").ifEmpty { Online.DEFAULT_SERVER }) }
-            var usr by remember { mutableStateOf(Online.get(ctx, "user")) }
             GlassField(srv, { srv = it; Online.set(ctx, "server", it.trim()) }, "Server address (https://…)", Modifier.fillMaxWidth())
-            GlassField(usr, { usr = it; Online.set(ctx, "user", it) }, "Your username", Modifier.fillMaxWidth().padding(top = 8.dp))
-            if (Online.norm(usr).isNotEmpty()) Text("You are @${Online.norm(usr)}", Modifier.padding(top = 6.dp, start = 8.dp), 13.sp, alpha = .7f)
+            Text("Log out", Modifier.fillMaxWidth().padding(top = 14.dp).springClick(onSignOut)
+                .glass(RoundedCornerShape(16.dp)).padding(14.dp), 14.sp, FontWeight.SemiBold)
         }
     }
 }
