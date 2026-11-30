@@ -577,9 +577,15 @@ fun Chat(initial: String, onBack: () -> Unit) {
         if (ch == 1 && !to.startsWith("@")) to = "@" + Online.norm(to)
         picked = true
         val typed = text.trim()
-        // Keep the quoted message in the composer preview only; never duplicate its text in the sent bubble.
+        // Quote only the selected message's visible text. If it was itself a reply,
+        // strip its older quote so reply chains never repeat the previous message.
+        val outgoing = if (replyTo != null && to.startsWith("@")) {
+            val selectedText = replyDisplayText(replyTo!!.body)
+            val sender = if (replyTo!!.sent) "You" else "@${Online.norm(to)}"
+            "↪ $sender: $selectedText\n$typed"
+        } else typed
         text = ""; replyTo = null
-        if (to.startsWith("@")) Store.sendOnline(ctx, to, typed) else Store.send(ctx, to.trim(), typed)
+        if (to.startsWith("@")) Store.sendOnline(ctx, to, outgoing) else Store.send(ctx, to.trim(), typed)
         scope.launch { st.animateScrollToItem(0) }
     }
 
@@ -614,7 +620,7 @@ fun Chat(initial: String, onBack: () -> Unit) {
                     Box(Modifier.width(3.dp).height(36.dp).clip(CircleShape).background(Color(0xFF40C4FF)))
                     Column(Modifier.weight(1f).padding(start = 9.dp)) {
                         Text(if (quoted.sent) "You" else (Contacts.name(ctx, to) ?: to), size = 12.sp, weight = FontWeight.Bold, alpha = .95f)
-                        Text(if (quoted.body.startsWith("CHATTER_MEDIA:")) runCatching { JSONObject(quoted.body.removePrefix("CHATTER_MEDIA:")).optString("name", "Attachment") }.getOrDefault("Attachment") else quoted.body, size = 13.sp, alpha = .72f, maxLines = 1)
+                        Text(replyDisplayText(quoted.body), size = 13.sp, alpha = .72f, maxLines = 1)
                     }
                     Text("×", Modifier.springClick { replyTo = null }.padding(horizontal = 8.dp), size = 22.sp)
                 }
@@ -689,6 +695,16 @@ fun Modifier.swipeToReply(onReply: () -> Unit): Modifier = composed {
                 onDragCancel = { scope.launch { offset.animateTo(0f, spring(Spring.DampingRatioNoBouncy, Spring.StiffnessMedium)) } }
             )
         }
+}
+
+/** Text shown when quoting a message. A reply quotes its own text, not its ancestor quote. */
+private fun replyDisplayText(body: String): String {
+    if (body.startsWith("CHATTER_MEDIA:")) {
+        return runCatching { JSONObject(body.removePrefix("CHATTER_MEDIA:")).optString("name", "Attachment") }
+            .getOrDefault("Attachment")
+    }
+    val visible = if (body.startsWith("↪ ") && body.contains("\n")) body.substringAfter("\n") else body
+    return visible.trim().ifEmpty { "Message" }
 }
 
 @Composable
