@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.ContactsContract.CommonDataKinds.Phone
@@ -90,7 +91,8 @@ object Store {
         val id = System.currentTimeMillis()
         add(ctx, Msg(id, num, body, id, true, 0))
         try {
-            val sm = ctx.getSystemService(SmsManager::class.java)
+            @Suppress("DEPRECATION")
+            val sm = if (Build.VERSION.SDK_INT >= 31) ctx.getSystemService(SmsManager::class.java) else SmsManager.getDefault()
             val parts = sm.divideMessage(body)
             fun pi(kind: Int, i: Int) = PendingIntent.getBroadcast(
                 ctx, (id % 100000).toInt() * 100 + kind * 10 + i % 10,
@@ -129,13 +131,14 @@ object Store {
 }
 
 object Online {
+    const val DEFAULT_SERVER = "https://chatter-cjbk.onrender.com"
     private fun sp(ctx: Context) = ctx.getSharedPreferences("online", 0)
     fun norm(s: String) = s.lowercase().removePrefix("@").filter { (it.isLetterOrDigit() && it.code < 128) || it in "_.-" }.take(32)
     fun get(ctx: Context, k: String) = sp(ctx).getString(k, "")!!
     fun set(ctx: Context, k: String, v: String) { sp(ctx).edit().putString(k, v).apply() }
     fun user(ctx: Context) = norm(get(ctx, "user"))
     fun server(ctx: Context): String {
-        val s = get(ctx, "server").trim().trimEnd('/')
+        val s = get(ctx, "server").trim().ifEmpty { DEFAULT_SERVER }.trimEnd('/')
         return if (s.isEmpty() || s.startsWith("http")) s else "https://$s"
     }
     /** Secret generated once per install; stops other people from taking your username. */

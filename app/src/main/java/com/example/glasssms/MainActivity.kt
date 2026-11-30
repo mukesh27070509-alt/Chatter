@@ -8,6 +8,7 @@ import android.content.ClipboardManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.drawable.ColorDrawable
+import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
@@ -197,11 +198,11 @@ fun Backdrop() {
     val a = if (d) 1f else .55f
     Box(Modifier.fillMaxSize().background(Brush.linearGradient(base))) {
         Box(Modifier.align(Alignment.TopStart).graphicsLayer { translationX = (t - .5f) * 200f; translationY = t * 120f }
-            .size(280.dp).blur(90.dp, BlurredEdgeTreatment.Unbounded).background(cols[0].copy(a), CircleShape))
+            .size(380.dp).background(Brush.radialGradient(listOf(cols[0].copy(a), Color.Transparent)), CircleShape))
         Box(Modifier.align(Alignment.CenterEnd).graphicsLayer { translationX = (.5f - t) * 220f; translationY = (t - .5f) * 260f }
-            .size(260.dp).blur(90.dp, BlurredEdgeTreatment.Unbounded).background(cols[1].copy(a), CircleShape))
+            .size(360.dp).background(Brush.radialGradient(listOf(cols[1].copy(a), Color.Transparent)), CircleShape))
         Box(Modifier.align(Alignment.BottomStart).graphicsLayer { translationX = t * 160f; translationY = (.5f - t) * 200f }
-            .size(300.dp).blur(100.dp, BlurredEdgeTreatment.Unbounded).background(cols[2].copy(a), CircleShape))
+            .size(400.dp).background(Brush.radialGradient(listOf(cols[2].copy(a), Color.Transparent)), CircleShape))
     }
 }
 
@@ -214,8 +215,10 @@ fun App() {
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { Store.tick++ }
     LaunchedEffect(Unit) {
         Prefs.load(ctx)
-        launcher.launch(arrayOf(Manifest.permission.SEND_SMS, Manifest.permission.RECEIVE_SMS,
-            Manifest.permission.READ_CONTACTS, Manifest.permission.POST_NOTIFICATIONS))
+        launcher.launch(buildList {
+            add(Manifest.permission.SEND_SMS); add(Manifest.permission.RECEIVE_SMS); add(Manifest.permission.READ_CONTACTS)
+            if (Build.VERSION.SDK_INT >= 33) add(Manifest.permission.POST_NOTIFICATIONS)
+        }.toTypedArray())
         startOnline(ctx)
     }
     LaunchedEffect(Prefs.wall, dark) {
@@ -439,9 +442,9 @@ fun SettingsPanel(onClose: () -> Unit) {
                 picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
             }
             Text("Online messages", Modifier.padding(top = 22.dp), 18.sp, FontWeight.Bold)
-            Text("Chat with other Glass SMS users over the internet using just a username. No phone number or sign-up.",
+            Text("Chat with other Chatter users over the internet using just a username. No phone number or sign-up.",
                 Modifier.padding(top = 2.dp, bottom = 8.dp), 12.sp, alpha = .6f)
-            var srv by remember { mutableStateOf(Online.get(ctx, "server")) }
+            var srv by remember { mutableStateOf(Online.get(ctx, "server").ifEmpty { Online.DEFAULT_SERVER }) }
             var usr by remember { mutableStateOf(Online.get(ctx, "user")) }
             GlassField(srv, { srv = it; Online.set(ctx, "server", it.trim()) }, "Server address (https://…)", Modifier.fillMaxWidth())
             GlassField(usr, { usr = it; Online.set(ctx, "user", it) }, "Your username", Modifier.fillMaxWidth().padding(top = 8.dp))

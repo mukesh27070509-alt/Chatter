@@ -36,7 +36,7 @@ class OnlineService : Service() {
         getSystemService(NotificationManager::class.java)
             .createNotificationChannel(NotificationChannel("online", "Connection", NotificationManager.IMPORTANCE_MIN))
         startForeground(1, Notification.Builder(this, "online").setSmallIcon(android.R.drawable.stat_notify_sync)
-            .setContentTitle("Glass SMS online").setContentText("Connected for instant messages").build())
+            .setContentTitle("Chatter online").setContentText("Connected for instant messages").build())
         if (!started) { started = true; Thread { loop() }.start() }
         return START_STICKY
     }
