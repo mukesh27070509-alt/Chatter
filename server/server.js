@@ -42,7 +42,7 @@ http.createServer((req, res) => {
       if (!auth(from, j.key)) return json(res, 403, { error: 'Username @' + from + ' is taken by someone else' });
       const cid = Number(j.id); // the sender's message id, shared so both phones can refer to the same message
       const id = Number.isSafeInteger(cid) && cid > 0 ? cid : Date.now() * 1000 + (seq++ % 1000);
-      json(res, 200, { ok: true, delivered: deliver(to, { id, from, body, ts: Date.now() }) });
+      json(res, 200, { ok: true, delivered: deliver(to, { id, from, body, ts: Date.now(), rid: Number(j.rid) || 0, rq: String(j.rq || '').slice(0, 200), rm: !!j.rm }) });
     });
   }
   if (u.pathname === '/delete' && req.method === 'POST') { // delete a message on the other phone too

@@ -21,12 +21,14 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.*
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.*
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -34,8 +36,10 @@ import androidx.compose.ui.composed
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.*
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
@@ -49,6 +53,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
@@ -79,12 +84,52 @@ val Presets = linkedMapOf(
     "Mint" to listOf(0xFF00C853L, 0xFF64FFDAL, 0xFFB2FF59L)
 )
 
-/** Liquid-glass surface: translucent gradient + specular rim light. Adapts to light/dark. */
+/** Shared slow clock that drives the fluid drift of every glass surface's light. */
+@Composable
+fun rememberFlow(): State<Float> =
+    rememberInfiniteTransition(label = "flow").animateFloat(0f, 1f,
+        infiniteRepeatable(tween(7000, easing = LinearEasing), RepeatMode.Restart), label = "flowT")
+
+/**
+ * Liquid-glass surface.
+ *  - translucency: body tint + soft forward-scattering haze (light diffusing inside the glass)
+ *  - reflection: a bright specular streak on the top-left and a faint environment reflection at the bottom
+ *  - optics: lens-like bevelled edge (bright inner rim where light bends in, dark outer rim, caustic glow)
+ *  - fluid: the highlight drifts slowly like light moving through liquid
+ */
 fun Modifier.glass(shape: Shape, tint: Color? = null): Modifier = composed {
     val d = LocalDark.current
     val t = tint ?: Color.White
+    val flow = rememberFlow()
     clip(shape)
-        .background(Brush.verticalGradient(listOf(t.copy(if (d) .26f else .62f), t.copy(if (d) .08f else .30f))))
+        .background(Brush.verticalGradient(listOf(t.copy(if (d) .24f else .58f), t.copy(if (d) .07f else .28f))))
+        .drawWithContent {
+            val w = size.width; val h = size.height; val m = size.minDimension
+            val ph = flow.value * 6.2831853f
+            val dx = kotlin.math.sin(ph) * .06f; val dy = kotlin.math.cos(ph) * .04f
+            // scattering: wide, soft haze blobs that bleed light through the glass
+            drawRect(Brush.radialGradient(listOf(Color.White.copy(if (d) .13f else .30f), Color.Transparent),
+                center = Offset(w * (.28f + dx), h * (.30f + dy)), radius = maxOf(w, h) * .65f))
+            drawRect(Brush.radialGradient(listOf(t.copy(if (d) .10f else .16f), Color.Transparent),
+                center = Offset(w * (.80f - dx), h * (.85f - dy)), radius = maxOf(w, h) * .55f))
+            drawContent()
+            // reflection: specular streak across the upper half + soft floor reflection
+            val sh = Path().apply {
+                moveTo(0f, 0f); lineTo(w * (.62f + dx), 0f); lineTo(w * (.30f + dx), h * .52f); lineTo(0f, h * .52f); close()
+            }
+            drawPath(sh, Brush.linearGradient(listOf(Color.White.copy(if (d) .20f else .38f), Color.Transparent),
+                start = Offset(0f, 0f), end = Offset(w * .5f, h * .6f)))
+            drawRect(Brush.verticalGradient(listOf(Color.Transparent, Color.White.copy(if (d) .07f else .14f)),
+                startY = h * .72f, endY = h))
+            // optics: bevelled lens edge. Light refracts in at the rim, so the rim is bright with a dark inner shadow.
+            val edge = (m * .10f).coerceIn(3f, 12f)
+            drawOutline(shape.createOutline(size, layoutDirection, this),
+                Brush.linearGradient(listOf(Color.White.copy(.95f), Color.White.copy(.10f), Color.White.copy(.45f), Color.White.copy(.08f)),
+                    start = Offset.Zero, end = Offset(w, h)), style = Stroke(edge * .45f))
+            drawOutline(shape.createOutline(size, layoutDirection, this),
+                Brush.linearGradient(listOf(Color.Transparent, Color.Black.copy(if (d) .30f else .12f), Color.Transparent),
+                    start = Offset(w, 0f), end = Offset(0f, h)), style = Stroke(edge * 1.6f))
+        }
         .border(1.dp, Brush.linearGradient(listOf(Color.White.copy(.9f), Color.White.copy(.05f), Color.White.copy(.4f), Color.White.copy(.05f))), shape)
 }
 
@@ -119,8 +164,9 @@ object LensFx { // only touched on Android 13+
                         float dist = length(d);
                         if (dist < r) {
                             float t = dist / r;
-                            q = lens[i].xy + d * (1.0 - s * (1.0 - t * t));
-                            ca = d / max(dist, 0.001) * s * 6.0 * t * t * t;
+                            float rim = smoothstep(0.55, 1.0, t);
+                            q = lens[i].xy + d * (1.0 - s * (1.0 - t * t) - s * 0.6 * rim * rim);
+                            ca = d / max(dist, 0.001) * s * 8.0 * rim * rim;
                         }
                     }
                 }
@@ -146,7 +192,7 @@ fun Modifier.glassButton(shape: Shape, tint: Color? = null, lens: Boolean = true
     val cb by rememberUpdatedState(onClick)
     var pressed by remember { mutableStateOf(false) }
     var touch by remember { mutableStateOf(Offset(.3f, .2f)) }
-    val p = animateFloatAsState(if (pressed) 1f else 0f, spring(Spring.DampingRatioMediumBouncy, 380f), label = "gp")
+    val p = animateFloatAsState(if (pressed) 1f else 0f, spring(Spring.DampingRatioLowBouncy, 260f), label = "gp")
     val hx = animateFloatAsState(touch.x, spring(Spring.DampingRatioLowBouncy, Spring.StiffnessLow), label = "hx")
     val hy = animateFloatAsState(touch.y, spring(Spring.DampingRatioLowBouncy, Spring.StiffnessLow), label = "hy")
     val id = remember { Lens.nextId() }
@@ -161,7 +207,7 @@ fun Modifier.glassButton(shape: Shape, tint: Color? = null, lens: Boolean = true
     LaunchedEffect(Unit) { snapshotFlow { p.value }.collect { push() } }
     DisposableEffect(Unit) { onDispose { Lens.remove(id) } }
     this.onGloballyPositioned { holder[0] = it; push() }
-        .graphicsLayer { val sc = 1f - .12f * p.value; scaleX = sc; scaleY = sc }
+        .graphicsLayer { val v = p.value; scaleX = 1f - .08f * v + .03f * v; scaleY = 1f - .12f * v }
         .pointerInput(Unit) {
             detectTapGestures(
                 onPress = { o ->
@@ -231,11 +277,16 @@ fun Text(s: String, modifier: Modifier = Modifier, size: TextUnit = 16.sp, weigh
     androidx.compose.foundation.text.BasicText(s, modifier,
         TextStyle(color = ink().copy(alpha), fontSize = size, fontWeight = weight), maxLines = maxLines)
 
+/** Text the way people type a sentence: first letter capital, everything after it lower-case. */
+fun sentenceCase(t: String) = if (t.isEmpty()) t else t.substring(0, 1).uppercase() + t.substring(1).lowercase()
+
 @Composable
-fun GlassField(value: String, onChange: (String) -> Unit, hint: String, modifier: Modifier) {
+fun GlassField(value: String, onChange: (String) -> Unit, hint: String, modifier: Modifier, sentence: Boolean = false) {
     Box(modifier.glass(RoundedCornerShape(26.dp)).padding(horizontal = 18.dp, vertical = 13.dp)) {
         if (value.isEmpty()) Text(hint, alpha = .5f)
-        BasicTextField(value, onChange, textStyle = TextStyle(color = ink(), fontSize = 16.sp),
+        BasicTextField(value, { onChange(if (sentence) sentenceCase(it) else it) },
+            textStyle = TextStyle(color = ink(), fontSize = 16.sp),
+            keyboardOptions = KeyboardOptions(capitalization = if (sentence) KeyboardCapitalization.Sentences else KeyboardCapitalization.None),
             cursorBrush = SolidColor(ink()), modifier = Modifier.fillMaxWidth())
     }
 }
@@ -470,6 +521,7 @@ fun Chat(initial: String, onBack: () -> Unit) {
     var picked by remember { mutableStateOf(initial.isNotEmpty()) }
     var ch by remember { mutableIntStateOf(if (initial.startsWith("@")) 1 else 0) } // 0 SMS, 1 Online (while choosing recipient)
     var text by remember { mutableStateOf("") }
+    var replyTo by remember { mutableStateOf<Msg?>(null) }
     val openedAt = remember { System.currentTimeMillis() }
     val st = rememberLazyListState()
     val (jelly, conn) = rememberJelly()
@@ -503,7 +555,8 @@ fun Chat(initial: String, onBack: () -> Unit) {
         if (ch == 1 && !to.startsWith("@")) to = "@" + Online.norm(to)
         picked = true
         val body = text.trim(); text = ""
-        if (to.startsWith("@")) Store.sendOnline(ctx, to, body) else Store.send(ctx, to.trim(), body)
+        val rp = replyTo; replyTo = null
+        if (to.startsWith("@")) Store.sendOnline(ctx, to, body, rp) else Store.send(ctx, to.trim(), body, rp)
         scope.launch { st.animateScrollToItem(0) }
     }
 
@@ -532,9 +585,10 @@ fun Chat(initial: String, onBack: () -> Unit) {
             itemsIndexed(msgs, key = { _, m -> m.id }) { i, m ->
                 Bubble(m, m.id > openedAt, Modifier
                     .animateItemPlacement(spring(Spring.DampingRatioMediumBouncy, Spring.StiffnessMediumLow))
-                    .jelly(jelly, i, st)) {
+                    .jelly(jelly, i, st), onReply = { replyTo = m }) {
                     val online = m.ch == 1 || m.address.startsWith("@")
                     Overlay.sheet = Sheet("Message", buildList {
+                        add(Act("Reply") { replyTo = m })
                         add(Act("Copy") { ctx.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("message", m.body)) })
                         if (online) {
                             add(Act("Delete for me") { Store.deleteMsg(ctx, m.id) })
@@ -544,8 +598,22 @@ fun Chat(initial: String, onBack: () -> Unit) {
                 }
             }
         }
+        AnimatedVisibility(replyTo != null,
+            enter = expandVertically(spring(Spring.DampingRatioLowBouncy, Spring.StiffnessMediumLow)) + fadeIn(),
+            exit = shrinkVertically() + fadeOut()) {
+            val r = replyTo
+            if (r != null) Row(Modifier.fillMaxWidth().padding(bottom = 6.dp).glass(RoundedCornerShape(20.dp)).padding(start = 14.dp, top = 8.dp, bottom = 8.dp, end = 4.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.width(3.dp).height(32.dp).clip(RoundedCornerShape(2.dp)).background(Color(0xFF40C4FF)))
+                Column(Modifier.weight(1f).padding(start = 10.dp)) {
+                    Text(if (r.sent) "Replying to yourself" else "Replying to " + (Contacts.name(ctx, r.address) ?: r.address), size = 12.sp, weight = FontWeight.SemiBold, alpha = .75f, maxLines = 1)
+                    Text(r.body, size = 14.sp, alpha = .65f, maxLines = 1)
+                }
+                Box(Modifier.size(36.dp).springClick { replyTo = null }, Alignment.Center) { Text("✕", size = 16.sp, alpha = .7f) }
+            }
+        }
         Row(verticalAlignment = Alignment.CenterVertically) {
-            GlassField(text, { text = it }, "Message", Modifier.weight(1f))
+            GlassField(text, { text = it }, "Message", Modifier.weight(1f), sentence = true)
             Spacer(Modifier.width(8.dp))
             Box(Modifier.size(50.dp).glassButton(CircleShape, Color(0xFF40C4FF)) { doSend() }, Alignment.Center) {
                 Text("↑", size = 22.sp, weight = FontWeight.Bold)
@@ -555,19 +623,61 @@ fun Chat(initial: String, onBack: () -> Unit) {
 }
 
 @Composable
-fun Bubble(m: Msg, fresh: Boolean, modifier: Modifier, onLong: () -> Unit) {
+fun Bubble(m: Msg, fresh: Boolean, modifier: Modifier, onReply: () -> Unit, onLong: () -> Unit) {
     val sc = remember { Animatable(if (fresh) .4f else 1f) }
     LaunchedEffect(Unit) { if (fresh) sc.animateTo(1f, spring(Spring.DampingRatioMediumBouncy, Spring.StiffnessMediumLow)) }
-    Column(modifier.fillMaxWidth().graphicsLayer {
-        scaleX = sc.value; scaleY = sc.value; alpha = sc.value.coerceIn(0f, 1f)
-        transformOrigin = TransformOrigin(if (m.sent) 1f else 0f, 1f)
-    }, horizontalAlignment = if (m.sent) Alignment.End else Alignment.Start) {
-        Text(m.body, Modifier.widthIn(max = 280.dp).springClickLong(onLong) {}
-            .glass(RoundedCornerShape(22.dp), if (m.sent) Color(0xFF40C4FF) else null)
-            .padding(horizontal = 16.dp, vertical = 10.dp), 16.sp)
-        if (m.sent) Text((if (m.ch == 1) "Online · " else "") +
-            when (m.status) { 0 -> "Sending…"; 1 -> "Sent"; 2 -> "Failed"; else -> "Delivered" },
-            Modifier.padding(top = 2.dp, end = 6.dp), 11.sp, alpha = .55f)
+    val haptic = LocalHapticFeedback.current
+    val scope = rememberCoroutineScope()
+    val swipe = remember { Animatable(0f) }
+    var armed by remember { mutableStateOf(false) }
+    val reply by rememberUpdatedState(onReply)
+    val trigger = 150f
+    Box(modifier.fillMaxWidth()) {
+        // reply icon that grows out as the bubble is dragged right
+        val prog = (swipe.value / trigger).coerceIn(0f, 1f)
+        Box(Modifier.align(Alignment.CenterStart).padding(start = 6.dp).size(34.dp)
+            .graphicsLayer { alpha = prog; scaleX = .4f + .6f * prog; scaleY = .4f + .6f * prog; translationX = swipe.value * .25f }
+            .glass(CircleShape, Color(0xFF40C4FF)), Alignment.Center) { Text("↩", size = 16.sp) }
+        Column(Modifier.fillMaxWidth()
+            .pointerInput(Unit) {
+                detectHorizontalDragGestures(
+                    onDragStart = { armed = false },
+                    onDragEnd = {
+                        if (armed) reply()
+                        scope.launch { swipe.animateTo(0f, spring(Spring.DampingRatioLowBouncy, Spring.StiffnessMediumLow)) }
+                    },
+                    onDragCancel = { scope.launch { swipe.animateTo(0f, spring(Spring.DampingRatioLowBouncy, Spring.StiffnessMediumLow)) } },
+                    onHorizontalDrag = { change, dx ->
+                        change.consume()
+                        // rubber-band resistance so the drag feels like pulling liquid
+                        val next = (swipe.value + dx * (1f - (swipe.value / (trigger * 1.8f)).coerceIn(0f, .85f))).coerceIn(0f, trigger * 1.8f)
+                        scope.launch { swipe.snapTo(next) }
+                        val now = next >= trigger
+                        if (now && !armed) haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        armed = now
+                    })
+            }
+            .graphicsLayer {
+                translationX = swipe.value
+                scaleX = sc.value; scaleY = sc.value; alpha = sc.value.coerceIn(0f, 1f)
+                transformOrigin = TransformOrigin(if (m.sent) 1f else 0f, 1f)
+            }, horizontalAlignment = if (m.sent) Alignment.End else Alignment.Start) {
+            Column(Modifier.widthIn(max = 280.dp).springClickLong(onLong) {}
+                .glass(RoundedCornerShape(22.dp), if (m.sent) Color(0xFF40C4FF) else null)
+                .padding(horizontal = 16.dp, vertical = 10.dp)) {
+                if (m.replyId != 0L || m.replyText.isNotEmpty()) Row(Modifier.padding(bottom = 6.dp).height(IntrinsicSize.Min)) {
+                    Box(Modifier.width(3.dp).fillMaxHeight().clip(RoundedCornerShape(2.dp)).background(ink().copy(.55f)))
+                    Column(Modifier.padding(start = 8.dp)) {
+                        Text(if (m.replyMine) "You" else "Them", size = 11.sp, weight = FontWeight.SemiBold, alpha = .7f, maxLines = 1)
+                        Text(m.replyText, size = 13.sp, alpha = .65f, maxLines = 2)
+                    }
+                }
+                Text(m.body, size = 16.sp)
+            }
+            if (m.sent) Text((if (m.ch == 1) "Online · " else "") +
+                when (m.status) { 0 -> "Sending…"; 1 -> "Sent"; 2 -> "Failed"; else -> "Delivered" },
+                Modifier.padding(top = 2.dp, end = 6.dp), 11.sp, alpha = .55f)
+        }
     }
 }
 

@@ -20,7 +20,7 @@ import java.net.HttpURLConnection
 import java.net.URL
 
 /** status: 0 sending, 1 sent, 2 failed, 3 delivered.  ch: 0 SMS, 1 online */
-data class Msg(val id: Long, val address: String, val body: String, val date: Long, val sent: Boolean, val status: Int = 1, val ch: Int = 0)
+data class Msg(val id: Long, val address: String, val body: String, val date: Long, val sent: Boolean, val status: Int = 1, val ch: Int = 0, val replyId: Long = 0L, val replyText: String = "", val replyMine: Boolean = false)
 
 /** Same person regardless of +91 / spaces. Online users are "@name". */
 fun key(a: String) = if (a.startsWith("@")) a.lowercase() else a.filter { it.isDigit() }.takeLast(10).ifEmpty { a }
@@ -36,7 +36,8 @@ object Store {
         val a = load(ctx)
         return (0 until a.length()).map {
             val o = a.getJSONObject(it)
-            Msg(o.optLong("i", o.getLong("d")), o.getString("a"), o.getString("b"), o.getLong("d"), o.getBoolean("s"), o.optInt("t", 1), o.optInt("c", 0))
+            Msg(o.optLong("i", o.getLong("d")), o.getString("a"), o.getString("b"), o.getLong("d"), o.getBoolean("s"), o.optInt("t", 1), o.optInt("c", 0),
+                o.optLong("r", 0L), o.optString("q", ""), o.optBoolean("rm", false))
         }
     }
 
@@ -54,7 +55,8 @@ object Store {
     @Synchronized fun add(ctx: Context, m: Msg): Boolean {
         val a = load(ctx)
         for (i in 0 until a.length()) { val o = a.getJSONObject(i); if (o.optLong("i") == m.id && o.getString("a") == m.address) return false }
-        a.put(JSONObject().put("i", m.id).put("a", m.address).put("b", m.body).put("d", m.date).put("s", m.sent).put("t", m.status).put("c", m.ch))
+        a.put(JSONObject().put("i", m.id).put("a", m.address).put("b", m.body).put("d", m.date).put("s", m.sent).put("t", m.status).put("c", m.ch)
+            .put("r", m.replyId).put("q", m.replyText).put("rm", m.replyMine))
         ensureChat(ctx, m.address)
         if (!m.sent) setFlag(ctx, "a", m.address, false) // new incoming message un-archives the chat
         save(ctx, a)
@@ -129,10 +131,10 @@ object Store {
     }
 
     // ----- SMS (cellular, no internet) -----
-    fun send(ctx: Context, to: String, body: String) {
+    fun send(ctx: Context, to: String, body: String, reply: Msg? = null) {
         val num = to.filter { it.isDigit() || it == '+' }
         val id = System.currentTimeMillis()
-        add(ctx, Msg(id, num, body, id, true, 0))
+        add(ctx, Msg(id, num, body, id, true, 0, 0, reply?.id ?: 0L, reply?.body?.take(120) ?: "", reply?.sent ?: false))
         try {
             @Suppress("DEPRECATION")
             val sm = if (Build.VERSION.SDK_INT >= 31) ctx.getSystemService(SmsManager::class.java) else SmsManager.getDefault()
@@ -147,11 +149,11 @@ object Store {
     }
 
     // ----- Online (internet, username only) -----
-    fun sendOnline(context: Context, to: String, body: String) {
+    fun sendOnline(context: Context, to: String, body: String, reply: Msg? = null) {
         val ctx = context.applicationContext
         val addr = "@" + Online.norm(to)
         val id = System.currentTimeMillis()
-        add(ctx, Msg(id, addr, body, id, true, 0, 1))
+        add(ctx, Msg(id, addr, body, id, true, 0, 1, reply?.id ?: 0L, reply?.body?.take(120) ?: "", reply?.sent ?: false))
         Thread {
             var err: String? = null; var delivered = false
             val server = Online.server(ctx); val me = Online.user(ctx)
@@ -161,6 +163,7 @@ object Store {
                 c.requestMethod = "POST"; c.connectTimeout = 20000; c.readTimeout = 20000; c.doOutput = true
                 c.setRequestProperty("Content-Type", "application/json")
                 val j = JSONObject().put("from", me).put("key", Online.key(ctx)).put("to", addr).put("body", body).put("id", id)
+                    .put("rid", reply?.id ?: 0L).put("rq", reply?.body?.take(120) ?: "").put("rm", reply?.sent ?: false)
                 c.outputStream.use { it.write(j.toString().toByteArray()) }
                 if (c.responseCode in 200..299) delivered = JSONObject(c.inputStream.bufferedReader().readText()).optBoolean("delivered")
                 else err = runCatching { JSONObject(c.errorStream.bufferedReader().readText()).getString("error") }.getOrDefault("Server error ${c.responseCode}")
