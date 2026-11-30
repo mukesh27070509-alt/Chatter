@@ -1,5 +1,10 @@
 // Chatter relay: zero dependencies. Run: node server.js
 const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const uploadDir = path.join(__dirname, 'uploads');
+fs.mkdirSync(uploadDir, { recursive: true });
 const PORT = process.env.PORT || 3000;
 const streams = new Map(); // user -> Set(res)
 const queue = new Map();   // user -> [event] waiting for the user to come online
@@ -17,7 +22,7 @@ const deliver = (to, m) => {
 };
 const readJson = (req, res, cb) => {
   let b = '';
-  req.on('data', d => { b += d; if (b.length > 20000) req.destroy(); });
+  req.on('data', d => { b += d; if (b.length > 18 * 1024 * 1024) req.destroy(); });
   req.on('end', () => { try { cb(JSON.parse(b)); } catch (e) { json(res, 400, { error: 'Bad request' }); } });
 };
 
@@ -34,6 +39,30 @@ http.createServer((req, res) => {
     const ka = setInterval(() => res.write(':ka\n\n'), 20000);
     req.on('close', () => { clearInterval(ka); streams.get(user).delete(res); });
     return;
+  }
+  if (u.pathname === '/upload' && req.method === 'POST') {
+    return readJson(req, res, j => {
+      const from = norm(j.from);
+      if (!auth(from, j.key)) return json(res, 403, { error: 'Not allowed' });
+      const data = String(j.data || '');
+      if (!data || data.length > 16 * 1024 * 1024) return json(res, 413, { error: 'File too large (12 MB maximum)' });
+      const ext = path.extname(String(j.name || '')).replace(/[^.a-zA-Z0-9]/g, '').slice(0, 12);
+      const id = crypto.randomBytes(16).toString('hex');
+      const file = id + ext;
+      try {
+        fs.writeFileSync(path.join(uploadDir, file), Buffer.from(data, 'base64'));
+        json(res, 200, { ok: true, path: '/uploads/' + file });
+      } catch (_) { json(res, 500, { error: 'Could not save attachment' }); }
+    });
+  }
+  if (u.pathname.startsWith('/uploads/')) {
+    const name = path.basename(u.pathname);
+    const file = path.join(uploadDir, name);
+    if (!fs.existsSync(file)) { res.writeHead(404); return res.end('Not found'); }
+    const ext = path.extname(file).toLowerCase();
+    const types = { '.jpg':'image/jpeg', '.jpeg':'image/jpeg', '.png':'image/png', '.webp':'image/webp', '.mp4':'video/mp4', '.m4v':'video/mp4', '.pdf':'application/pdf', '.mp3':'audio/mpeg', '.m4a':'audio/mp4', '.aac':'audio/aac', '.ogg':'audio/ogg', '.wav':'audio/wav', '.doc':'application/msword', '.docx':'application/vnd.openxmlformats-officedocument.wordprocessingml.document', '.txt':'text/plain' };
+    res.writeHead(200, { 'Content-Type': types[ext] || 'application/octet-stream', 'Content-Length': fs.statSync(file).size });
+    return fs.createReadStream(file).pipe(res);
   }
   if (u.pathname === '/send' && req.method === 'POST') {
     return readJson(req, res, j => {

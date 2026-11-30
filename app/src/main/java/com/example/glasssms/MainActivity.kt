@@ -5,6 +5,11 @@ import android.Manifest
 import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.Intent
+import android.net.Uri
+import android.media.MediaRecorder
+import android.database.Cursor
+import org.json.JSONObject
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.drawable.ColorDrawable
@@ -56,6 +61,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.platform.LocalFocusManager
 import kotlinx.coroutines.launch
 import java.io.File
 import java.text.SimpleDateFormat
@@ -471,10 +477,13 @@ fun Chat(initial: String, onBack: () -> Unit) {
     val scope = rememberCoroutineScope()
     var to by remember { mutableStateOf(initial) }
     var picked by remember { mutableStateOf(initial.isNotEmpty()) }
-    var ch by remember { mutableIntStateOf(if (initial.startsWith("@")) 1 else 0) } // 0 SMS, 1 Online (while choosing recipient)
+    var ch by remember { mutableIntStateOf(if (initial.startsWith("@")) 1 else 0) }
     var text by remember { mutableStateOf("") }
     var replyTo by remember { mutableStateOf<Msg?>(null) }
-    val openedAt = remember { System.currentTimeMillis() }
+    var attachMenu by remember { mutableStateOf(false) }
+    var recording by remember { mutableStateOf(false) }
+    var recorder by remember { mutableStateOf<MediaRecorder?>(null) }
+    var voiceFile by remember { mutableStateOf<File?>(null) }
     val st = rememberLazyListState()
     val (jelly, conn) = rememberJelly()
     val msgs = remember(Store.tick, to) {
@@ -486,20 +495,32 @@ fun Chat(initial: String, onBack: () -> Unit) {
     val archived = remember(Store.tick, to) { key(to) in Store.archived(ctx) }
     val toNow by rememberUpdatedState(to)
     val backNow by rememberUpdatedState(onBack)
+    val imageVideoPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        if (uri != null) sendPickedMedia(ctx, uri, to, ch)
+    }
+    val documentPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) { runCatching { ctx.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }; sendPickedMedia(ctx, uri, to, ch) }
+    }
+    val audioPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri != null) sendPickedMedia(ctx, uri, to, ch)
+    }
+    val micPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) startVoiceRecording(ctx) { r, f -> recorder = r; voiceFile = f; recording = true }
+    }
+    DisposableEffect(recorder, voiceFile) {
+        val activeRecorder = recorder
+        val activeFile = voiceFile
+        onDispose { runCatching { activeRecorder?.stop() }; runCatching { activeRecorder?.release() }; activeFile?.delete() }
+    }
 
     LaunchedEffect(picked, ch, pinned, archived) {
         Overlay.fabBottom = 74.dp; Overlay.menu = false
-        Overlay.items = if (!picked) listOf(
-            FabItem("⇄", if (ch == 0) "Use Online (username)" else "Use SMS (no internet)") { ch = 1 - ch })
+        Overlay.items = if (!picked) listOf(FabItem("⇄", if (ch == 0) "Use Online (username)" else "Use SMS (no internet)") { ch = 1 - ch })
         else listOf(
             FabItem("📌", if (pinned) "Unpin" else "Pin") { Store.togglePin(ctx, toNow) },
             FabItem("🗄", if (archived) "Unarchive" else "Archive") { Store.toggleArchive(ctx, toNow); if (!archived) backNow() },
-            FabItem("🧹", "Clear chat") {
-                Overlay.sheet = Sheet("Remove all messages in this chat?", listOf(Act("Clear chat", true) { Store.clearChat(ctx, toNow) }))
-            },
-            FabItem("🗑", "Delete chat") {
-                Overlay.sheet = Sheet("Delete this chat?", listOf(Act("Delete chat", true) { Store.deleteChat(ctx, toNow); backNow() }))
-            })
+            FabItem("🧹", "Clear chat") { Overlay.sheet = Sheet("Remove all messages in this chat?", listOf(Act("Clear chat", true) { Store.clearChat(ctx, toNow) })) },
+            FabItem("🗑", "Delete chat") { Overlay.sheet = Sheet("Delete this chat?", listOf(Act("Delete chat", true) { Store.deleteChat(ctx, toNow); backNow() })) })
     }
 
     fun doSend() {
@@ -508,7 +529,10 @@ fun Chat(initial: String, onBack: () -> Unit) {
         picked = true
         val typed = text.trim()
         val quoted = replyTo
-        val body = if (quoted != null) "↪ ${if (quoted.sent) "You" else (Contacts.name(ctx, to) ?: to)}: ${quoted.body.take(160)}\n$typed" else typed
+        val quotedBody = quoted?.body?.let { q ->
+            if (q.startsWith("CHATTER_MEDIA:")) runCatching { "Attachment: " + JSONObject(q.removePrefix("CHATTER_MEDIA:")).optString("name", "Media") }.getOrDefault("Attachment") else q
+        }.orEmpty()
+        val body = if (quoted != null) "↪ ${if (quoted.sent) "You" else (Contacts.name(ctx, to) ?: to)}: ${quotedBody.take(160)}\n$typed" else typed
         text = ""; replyTo = null
         if (to.startsWith("@")) Store.sendOnline(ctx, to, body) else Store.send(ctx, to.trim(), body)
         scope.launch { st.animateScrollToItem(0) }
@@ -520,78 +544,144 @@ fun Chat(initial: String, onBack: () -> Unit) {
             if (!picked) GlassField(to, { to = it }, if (ch == 1) "Username" else "To: name or number", Modifier.weight(1f).padding(start = 8.dp))
             else Text((if (pinned) "📌 " else "") + (Contacts.name(ctx, to) ?: to), Modifier.weight(1f).padding(start = 10.dp), 18.sp, FontWeight.SemiBold, maxLines = 1)
         }
-        AnimatedVisibility(showRow || sugg.isNotEmpty(),
-            enter = expandVertically(spring(Spring.DampingRatioLowBouncy)) + fadeIn(), exit = shrinkVertically() + fadeOut()) {
+        AnimatedVisibility(showRow || sugg.isNotEmpty(), enter = expandVertically(spring(Spring.DampingRatioLowBouncy)) + fadeIn(), exit = shrinkVertically() + fadeOut()) {
             Column(Modifier.fillMaxWidth().padding(top = 8.dp).glass(RoundedCornerShape(22.dp)).padding(6.dp)) {
-                sugg.forEach { c ->
-                    Column(Modifier.fillMaxWidth().springClick { to = c.number; picked = true }.padding(12.dp)) {
-                        Text(c.name, size = 16.sp, weight = FontWeight.SemiBold)
-                        Text(c.number, size = 13.sp, alpha = .6f)
-                    }
-                }
-                if (showRow) Text(if (ch == 1) "Chat with @${Online.norm(to)}" else "Send to ${to.trim()}",
-                    Modifier.fillMaxWidth().springClick { if (ch == 1) to = "@" + Online.norm(to); picked = true }.padding(12.dp),
-                    15.sp, FontWeight.Medium)
+                sugg.forEach { c -> Column(Modifier.fillMaxWidth().springClick { to = c.number; picked = true }.padding(12.dp)) { Text(c.name, size = 16.sp, weight = FontWeight.SemiBold); Text(c.number, size = 13.sp, alpha = .6f) } }
+                if (showRow) Text(if (ch == 1) "Chat with @${Online.norm(to)}" else "Send to ${to.trim()}", Modifier.fillMaxWidth().springClick { if (ch == 1) to = "@" + Online.norm(to); picked = true }.padding(12.dp), 15.sp, FontWeight.Medium)
             }
         }
-        LazyColumn(Modifier.weight(1f).nestedScroll(conn).padding(vertical = 8.dp), st, reverseLayout = true,
-            verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        LazyColumn(Modifier.weight(1f).nestedScroll(conn).padding(vertical = 8.dp), st, reverseLayout = true, verticalArrangement = Arrangement.spacedBy(6.dp)) {
             itemsIndexed(msgs, key = { _, m -> m.id }) { i, m ->
-                Bubble(m, m.id > openedAt, Modifier
-                    .animateItemPlacement(spring(Spring.DampingRatioMediumBouncy, Spring.StiffnessMediumLow))
-                    .jelly(jelly, i, st)
-                    .swipeToReply { replyTo = m }) {
+                Bubble(m, m.id > System.currentTimeMillis() - 5000, Modifier.animateItemPlacement(spring(Spring.DampingRatioNoBouncy, Spring.StiffnessMediumLow)).jelly(jelly, i, st).swipeToReply { replyTo = m }) {
                     val online = m.ch == 1 || m.address.startsWith("@")
                     Overlay.sheet = Sheet("Message", buildList {
                         add(Act("Reply") { replyTo = m })
                         add(Act("Copy") { ctx.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("message", m.body)) })
-                        if (online) {
-                            add(Act("Delete for me") { Store.deleteMsg(ctx, m.id) })
-                            add(Act("Delete for everyone", true) { Store.deleteForEveryone(ctx, m) })
-                        } else add(Act("Delete", true) { Store.deleteMsg(ctx, m.id) })
+                        if (online) { add(Act("Delete for me") { Store.deleteMsg(ctx, m.id) }); add(Act("Delete for everyone", true) { Store.deleteForEveryone(ctx, m) }) }
+                        else add(Act("Delete", true) { Store.deleteMsg(ctx, m.id) })
                     })
                 }
             }
         }
-        if (replyTo != null) {
-            Row(Modifier.fillMaxWidth().padding(bottom = 6.dp).glass(RoundedCornerShape(16.dp)).padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    Text(if (replyTo!!.sent) "Replying to you" else "Replying to message", size = 12.sp, weight = FontWeight.SemiBold)
-                    Text(replyTo!!.body, size = 13.sp, alpha = .7f, maxLines = 1)
+        AnimatedVisibility(replyTo != null, enter = expandVertically(spring(Spring.DampingRatioNoBouncy, Spring.StiffnessMedium)) + fadeIn(tween(120)), exit = shrinkVertically(tween(130)) + fadeOut(tween(90))) {
+            replyTo?.let { quoted ->
+                Row(Modifier.fillMaxWidth().padding(bottom = 7.dp).glass(RoundedCornerShape(15.dp)).padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.width(3.dp).height(36.dp).clip(CircleShape).background(Color(0xFF40C4FF)))
+                    Column(Modifier.weight(1f).padding(start = 9.dp)) {
+                        Text(if (quoted.sent) "You" else (Contacts.name(ctx, to) ?: to), size = 12.sp, weight = FontWeight.Bold, alpha = .95f)
+                        Text(if (quoted.body.startsWith("CHATTER_MEDIA:")) runCatching { JSONObject(quoted.body.removePrefix("CHATTER_MEDIA:")).optString("name", "Attachment") }.getOrDefault("Attachment") else quoted.body, size = 13.sp, alpha = .72f, maxLines = 1)
+                    }
+                    Text("×", Modifier.springClick { replyTo = null }.padding(horizontal = 8.dp), size = 22.sp)
                 }
-                Text("×", Modifier.springClick { replyTo = null }.padding(horizontal = 8.dp), size = 22.sp)
             }
         }
-        Row(verticalAlignment = Alignment.CenterVertically) {
+        AnimatedVisibility(attachMenu && ch == 1, enter = expandVertically(spring(Spring.DampingRatioNoBouncy)) + fadeIn(), exit = shrinkVertically(tween(130)) + fadeOut(tween(100))) {
+            Column(Modifier.fillMaxWidth().padding(bottom = 8.dp).glass(RoundedCornerShape(20.dp)).padding(8.dp)) {
+                // WhatsApp-like attachment order: Document, Gallery, Audio.
+                AttachmentOption("📄", "Document") { attachMenu = false; documentPicker.launch(arrayOf("*/*")) }
+                AttachmentOption("🖼", "Gallery · Photos and videos") { attachMenu = false; imageVideoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)) }
+                AttachmentOption("🎵", "Audio") { attachMenu = false; audioPicker.launch("audio/*") }
+            }
+        }
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+            if (ch == 1) Box(Modifier.size(44.dp).glassButton(CircleShape, if (attachMenu) Color(0xFF40C4FF) else null) { attachMenu = !attachMenu }, Alignment.Center) { Text("＋", size = 25.sp) }
             GlassField(text, { text = it }, "Message", Modifier.weight(1f))
-            Spacer(Modifier.width(8.dp))
-            Box(Modifier.size(50.dp).glassButton(CircleShape, Color(0xFF40C4FF)) { doSend() }, Alignment.Center) {
-                Text("↑", size = 22.sp, weight = FontWeight.Bold)
+            if (text.isNotBlank()) {
+                Box(Modifier.size(48.dp).glassButton(CircleShape, Color(0xFF40C4FF)) { doSend() }, Alignment.Center) { Text("↑", size = 22.sp, weight = FontWeight.Bold) }
+            } else if (ch == 1) {
+                Box(Modifier.size(48.dp).glassButton(CircleShape, if (recording) Color(0xFFFF5252) else Color(0xFF40C4FF)) {
+                    if (!recording) micPermission.launch(Manifest.permission.RECORD_AUDIO)
+                    else {
+                        runCatching { recorder?.stop() }; runCatching { recorder?.release() }; recorder = null; recording = false
+                        voiceFile?.let { f -> Store.sendOnlineMedia(ctx, to, f.readBytes(), "Voice message.m4a", "audio/mp4"); f.delete() }; voiceFile = null
+                    }
+                }, Alignment.Center) { Text(if (recording) "■" else "🎙", size = 21.sp) }
             }
         }
+        if (recording) Text("Recording voice message · tap stop to send", Modifier.fillMaxWidth().padding(top = 5.dp), 11.sp, alpha = .7f)
+        if (ch == 0) Text("Attachments and voice messages require an Online chat", Modifier.fillMaxWidth().padding(top = 4.dp), 10.sp, alpha = .5f)
     }
 }
 
-fun Modifier.swipeToReply(onReply: () -> Unit): Modifier = pointerInput(Unit) {
-    var distance = 0f
-    detectHorizontalDragGestures(
-        onHorizontalDrag = { _, amount -> distance += amount },
-        onDragEnd = { if (distance > 64.dp.toPx()) onReply(); distance = 0f },
-        onDragCancel = { distance = 0f }
-    )
+@Composable
+fun AttachmentOption(icon: String, label: String, onClick: () -> Unit) {
+    Row(Modifier.fillMaxWidth().springClick(onClick).padding(horizontal = 10.dp, vertical = 11.dp), verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.size(36.dp).glass(CircleShape), Alignment.Center) { Text(icon, size = 18.sp) }
+        Text(label, Modifier.padding(start = 12.dp), 14.sp, FontWeight.Medium)
+    }
+}
+
+private fun sendPickedMedia(ctx: android.content.Context, uri: Uri, to: String, channel: Int) {
+    if (channel != 1 || to.isBlank()) return
+    runCatching {
+        val name = ctx.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c -> if (c.moveToFirst()) c.getString(0) else null } ?: "Attachment"
+        val mime = ctx.contentResolver.getType(uri) ?: "application/octet-stream"
+        val bytes = ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: error("Can't read this file")
+        Store.sendOnlineMedia(ctx, to, bytes, name, mime)
+    }.onFailure { android.widget.Toast.makeText(ctx, "Couldn't read attachment: ${it.message}", android.widget.Toast.LENGTH_LONG).show() }
+}
+
+@Suppress("DEPRECATION")
+private fun startVoiceRecording(ctx: android.content.Context, onStarted: (MediaRecorder, File) -> Unit) {
+    runCatching {
+        val file = File(ctx.cacheDir, "voice-${System.currentTimeMillis()}.m4a")
+        val r = if (Build.VERSION.SDK_INT >= 31) MediaRecorder(ctx) else MediaRecorder()
+        r.setAudioSource(MediaRecorder.AudioSource.MIC); r.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+        r.setAudioEncoder(MediaRecorder.AudioEncoder.AAC); r.setAudioEncodingBitRate(96000); r.setAudioSamplingRate(44100)
+        r.setOutputFile(file.absolutePath); r.prepare(); r.start(); onStarted(r, file)
+    }.onFailure { android.widget.Toast.makeText(ctx, "Couldn't start recording: ${it.message}", android.widget.Toast.LENGTH_LONG).show() }
+}
+
+fun Modifier.swipeToReply(onReply: () -> Unit): Modifier = composed {
+    val offset = remember { Animatable(0f) }
+    val scope = rememberCoroutineScope()
+    val cb by rememberUpdatedState(onReply)
+    graphicsLayer { translationX = offset.value }
+        .pointerInput(Unit) {
+            detectHorizontalDragGestures(
+                onHorizontalDrag = { _, amount -> scope.launch { offset.snapTo((offset.value + amount).coerceIn(0f, 92.dp.toPx())) } },
+                onDragEnd = { val trigger = offset.value > 58.dp.toPx(); scope.launch { offset.animateTo(0f, spring(Spring.DampingRatioNoBouncy, Spring.StiffnessMedium)) }; if (trigger) cb() },
+                onDragCancel = { scope.launch { offset.animateTo(0f, spring(Spring.DampingRatioNoBouncy, Spring.StiffnessMedium)) } }
+            )
+        }
 }
 
 @Composable
 fun Bubble(m: Msg, fresh: Boolean, modifier: Modifier, onLong: () -> Unit) {
+    val ctx = LocalContext.current
     val sc = remember { Animatable(if (fresh) .4f else 1f) }
     LaunchedEffect(Unit) { if (fresh) sc.animateTo(1f, spring(Spring.DampingRatioMediumBouncy, Spring.StiffnessMediumLow)) }
     Column(modifier.fillMaxWidth().graphicsLayer {
         scaleX = sc.value; scaleY = sc.value; alpha = sc.value.coerceIn(0f, 1f)
         transformOrigin = TransformOrigin(if (m.sent) 1f else 0f, 1f)
     }, horizontalAlignment = if (m.sent) Alignment.End else Alignment.Start) {
-        Text(m.body, Modifier.widthIn(max = 280.dp).springClickLong(onLong) {}
-            .glass(RoundedCornerShape(22.dp), if (m.sent) Color(0xFF40C4FF) else null)
-            .padding(horizontal = 16.dp, vertical = 10.dp), 16.sp)
+        val media = remember(m.body) { if (m.body.startsWith("CHATTER_MEDIA:")) runCatching { JSONObject(m.body.removePrefix("CHATTER_MEDIA:")) }.getOrNull() else null }
+        if (media != null) {
+            val label = media.optString("name", "Attachment")
+            val kind = media.optString("kind", "file")
+            Row(Modifier.widthIn(max = 290.dp).springClickLong(onLong) {
+                runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(media.optString("url")))) }
+            }.glass(RoundedCornerShape(20.dp), if (m.sent) Color(0xFF40C4FF) else null).padding(13.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(when (kind) { "image" -> "🖼"; "video" -> "▶"; "audio" -> "♫"; else -> "📄" }, size = 25.sp)
+                Column(Modifier.weight(1f).padding(start = 10.dp)) { Text(label, size = 14.sp, weight = FontWeight.SemiBold, maxLines = 1); Text(kind.uppercase() + " · Tap to open", size = 10.sp, alpha = .65f) }
+            }
+        } else {
+            val isReply = m.body.startsWith("↪ ") && m.body.contains("\n")
+            Column(Modifier.widthIn(max = 290.dp).springClickLong(onLong) {}
+                .glass(RoundedCornerShape(21.dp), if (m.sent) Color(0xFF40C4FF) else null).padding(horizontal = 14.dp, vertical = 9.dp)) {
+                if (isReply) {
+                    val quote = m.body.substringBefore("\n").removePrefix("↪ ")
+                    Row(Modifier.fillMaxWidth().padding(bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Box(Modifier.width(3.dp).height(30.dp).clip(CircleShape).background(if (m.sent) Color.White.copy(.9f) else Color(0xFF40C4FF)))
+                        Column(Modifier.padding(start = 8.dp)) {
+                            Text(quote.substringBefore(": ").take(40), size = 11.sp, weight = FontWeight.Bold)
+                            Text(quote.substringAfter(": ", quote).take(85), size = 12.sp, alpha = .72f, maxLines = 1)
+                        }
+                    }
+                    Text(m.body.substringAfter("\n"), size = 15.sp)
+                } else Text(m.body, size = 16.sp)
+            }
+        }
         if (m.sent) Text((if (m.ch == 1) "Online · " else "") +
             when (m.status) { 0 -> "Sending…"; 1 -> "Sent"; 2 -> "Failed"; else -> "Delivered" },
             Modifier.padding(top = 2.dp, end = 6.dp), 11.sp, alpha = .55f)

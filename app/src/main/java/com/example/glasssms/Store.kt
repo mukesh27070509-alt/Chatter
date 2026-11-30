@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.util.Base64
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -144,6 +145,35 @@ object Store {
             sm.sendMultipartTextMessage(num, null, parts,
                 ArrayList(parts.indices.map { pi(0, it) }), ArrayList(parts.indices.map { pi(1, it) }))
         } catch (e: Exception) { setStatus(ctx, id, 2) }
+    }
+
+
+    /** Uploads a media payload to the relay, then sends a compact media message to an online chat. */
+    fun sendOnlineMedia(context: Context, to: String, bytes: ByteArray, fileName: String, mime: String) {
+        val ctx = context.applicationContext
+        if (bytes.isEmpty() || bytes.size > 12 * 1024 * 1024) {
+            Handler(Looper.getMainLooper()).post { Toast.makeText(ctx, "Choose a file smaller than 12 MB", Toast.LENGTH_LONG).show() }
+            return
+        }
+        Thread {
+            try {
+                val server = Online.server(ctx)
+                val upload = URL("$server/upload").openConnection() as HttpURLConnection
+                upload.requestMethod = "POST"; upload.connectTimeout = 30000; upload.readTimeout = 30000; upload.doOutput = true
+                upload.setRequestProperty("Content-Type", "application/json")
+                val payload = JSONObject().put("from", Online.user(ctx)).put("key", Online.key(ctx))
+                    .put("name", fileName.take(120)).put("mime", mime.take(100))
+                    .put("data", Base64.encodeToString(bytes, Base64.NO_WRAP))
+                upload.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
+                val response = (if (upload.responseCode in 200..299) upload.inputStream else upload.errorStream).bufferedReader().use { it.readText() }
+                if (upload.responseCode !in 200..299) throw IllegalStateException(JSONObject(response).optString("error", "Upload failed"))
+                val url = server + JSONObject(response).getString("path")
+                val media = JSONObject().put("kind", mime.substringBefore('/')).put("name", fileName.take(120)).put("url", url)
+                sendOnline(ctx, to, "CHATTER_MEDIA:" + media.toString())
+            } catch (e: Exception) {
+                Handler(Looper.getMainLooper()).post { Toast.makeText(ctx, "Couldn't send attachment: ${e.message ?: "network error"}", Toast.LENGTH_LONG).show() }
+            }
+        }.start()
     }
 
     // ----- Online (internet, username only) -----
