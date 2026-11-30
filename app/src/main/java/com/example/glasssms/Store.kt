@@ -35,10 +35,22 @@ object Store {
 
     fun all(ctx: Context): List<Msg> {
         val a = load(ctx)
-        return (0 until a.length()).map {
-            val o = a.getJSONObject(it)
-            Msg(o.optLong("i", o.getLong("d")), o.getString("a"), o.getString("b"), o.getLong("d"), o.getBoolean("s"), o.optInt("t", 1), o.optInt("c", 0))
+        val now = System.currentTimeMillis()
+        val result = ArrayList<Msg>()
+        val retained = JSONArray()
+        var changed = false
+        for (i in 0 until a.length()) {
+            val o = a.getJSONObject(i)
+            val addr = o.getString("a")
+            val ttl = disappearingSeconds(ctx, addr)
+            val date = o.getLong("d")
+            if (ttl > 0 && now - date > ttl * 1000L) { changed = true; continue }
+            retained.put(o)
+            if (isBlocked(ctx, addr)) continue
+            result.add(Msg(o.optLong("i", date), addr, o.getString("b"), date, o.getBoolean("s"), o.optInt("t", 1), o.optInt("c", 0)))
         }
+        if (changed) sp(ctx).edit().putString("m", retained.toString()).apply()
+        return result
     }
 
     fun chats(ctx: Context): List<String> {
@@ -129,8 +141,39 @@ object Store {
         bump()
     }
 
+
+    // ----- chat controls and organization (local to this device) -----
+    private fun chatPref(ctx: Context) = ctx.getSharedPreferences("chat_controls", 0)
+    private fun boolSet(ctx: Context, name: String): Set<String> = JSONArray(chatPref(ctx).getString(name, "[]")).let { a -> (0 until a.length()).map { a.getString(it) }.toSet() }
+    private fun setBool(ctx: Context, name: String, addr: String, enabled: Boolean) {
+        val s = boolSet(ctx, name).toMutableSet(); val k = key(addr)
+        if (enabled) s.add(k) else s.remove(k)
+        chatPref(ctx).edit().putString(name, JSONArray(s.toList()).toString()).apply(); bump()
+    }
+    fun isMuted(ctx: Context, addr: String) = key(addr) in boolSet(ctx, "muted")
+    fun toggleMute(ctx: Context, addr: String) = setBool(ctx, "muted", addr, !isMuted(ctx, addr))
+    fun isUnread(ctx: Context, addr: String) = key(addr) in boolSet(ctx, "unread")
+    fun toggleUnread(ctx: Context, addr: String) = setBool(ctx, "unread", addr, !isUnread(ctx, addr))
+    fun setUnread(ctx: Context, addr: String, unread: Boolean) = setBool(ctx, "unread", addr, unread)
+    fun isBlocked(ctx: Context, addr: String) = key(addr) in boolSet(ctx, "blocked")
+    fun toggleBlock(ctx: Context, addr: String) = setBool(ctx, "blocked", addr, !isBlocked(ctx, addr))
+    fun disappearingSeconds(ctx: Context, addr: String) = chatPref(ctx).getLong("ttl_${key(addr)}", 0L)
+    fun setDisappearing(ctx: Context, addr: String, seconds: Long) { chatPref(ctx).edit().putLong("ttl_${key(addr)}", seconds).apply(); bump() }
+    fun draft(ctx: Context, addr: String) = chatPref(ctx).getString("draft_${key(addr)}", "") ?: ""
+    fun saveDraft(ctx: Context, addr: String, value: String) { chatPref(ctx).edit().putString("draft_${key(addr)}", value).apply() }
+    fun chatWallpaper(ctx: Context, addr: String) = chatPref(ctx).getString("wall_${key(addr)}", "") ?: ""
+    fun setChatWallpaper(ctx: Context, addr: String, value: String) { chatPref(ctx).edit().putString("wall_${key(addr)}", value).apply(); Prefs.rev++; bump() }
+    fun folder(ctx: Context, addr: String) = chatPref(ctx).getString("folder_${key(addr)}", "All") ?: "All"
+    fun setFolder(ctx: Context, addr: String, value: String) { chatPref(ctx).edit().putString("folder_${key(addr)}", value).apply(); bump() }
+    fun folderNames(ctx: Context): List<String> = JSONArray(chatPref(ctx).getString("folders", "[\"All\",\"Personal\",\"Work\"]")).let { a -> (0 until a.length()).map { a.getString(it) } }
+    fun addFolder(ctx: Context, name: String) { val n = name.trim().take(24); if (n.isBlank()) return; val f = (folderNames(ctx) + n).distinct(); chatPref(ctx).edit().putString("folders", JSONArray(f).toString()).apply(); bump() }
+    fun removeFolder(ctx: Context, name: String) { if (name == "All") return; val f = folderNames(ctx).filterNot { it == name }; chatPref(ctx).edit().putString("folders", JSONArray(f).toString()).apply(); chats(ctx).forEach { if (folder(ctx, it) == name) setFolder(ctx, it, "All") }; bump() }
+    fun notificationSound(ctx: Context, addr: String) = chatPref(ctx).getString("sound_${key(addr)}", "default") ?: "default"
+    fun setNotificationSound(ctx: Context, addr: String, value: String) { chatPref(ctx).edit().putString("sound_${key(addr)}", value).apply(); bump() }
+
     // ----- SMS (cellular, no internet) -----
     fun send(ctx: Context, to: String, body: String) {
+        if (isBlocked(ctx, to)) { Handler(Looper.getMainLooper()).post { Toast.makeText(ctx, "This user is blocked", Toast.LENGTH_SHORT).show() }; return }
         val num = to.filter { it.isDigit() || it == '+' }
         val id = System.currentTimeMillis()
         add(ctx, Msg(id, num, body, id, true, 0))
@@ -147,6 +190,23 @@ object Store {
         } catch (e: Exception) { setStatus(ctx, id, 2) }
     }
 
+
+    fun reportUser(context: Context, target: String) {
+        val ctx = context.applicationContext
+        Thread {
+            var message = "Report submitted."
+            try {
+                val c = URL(Online.server(ctx) + "/report").openConnection() as HttpURLConnection
+                c.requestMethod = "POST"; c.connectTimeout = 20000; c.readTimeout = 20000; c.doOutput = true
+                c.setRequestProperty("Content-Type", "application/json")
+                val j = JSONObject().put("from", Online.user(ctx)).put("key", Online.key(ctx)).put("target", target).put("reason", "User reported from Chatter")
+                c.outputStream.use { it.write(j.toString().toByteArray()) }
+                val raw = (if (c.responseCode in 200..299) c.inputStream else c.errorStream).bufferedReader().use { it.readText() }
+                if (c.responseCode !in 200..299) message = JSONObject(raw).optString("error", "Could not submit report")
+            } catch (e: Exception) { message = "Couldn't submit report: ${e.message ?: "network error"}" }
+            Handler(Looper.getMainLooper()).post { Toast.makeText(ctx, message, Toast.LENGTH_LONG).show() }
+        }.start()
+    }
 
     /** Uploads a media payload to the relay, then sends a compact media message to an online chat. */
     fun sendOnlineMedia(context: Context, to: String, bytes: ByteArray, fileName: String, mime: String) {
@@ -179,6 +239,7 @@ object Store {
     // ----- Online (internet, username only) -----
     fun sendOnline(context: Context, to: String, body: String) {
         val ctx = context.applicationContext
+        if (isBlocked(ctx, to)) { Handler(Looper.getMainLooper()).post { Toast.makeText(ctx, "This user is blocked", Toast.LENGTH_SHORT).show() }; return }
         val addr = "@" + Online.norm(to)
         val id = System.currentTimeMillis()
         add(ctx, Msg(id, addr, body, id, true, 0, 1))
@@ -276,7 +337,9 @@ object Contacts {
 
 object Prefs {
     var wall by mutableStateOf("Aurora")
+    var theme by mutableStateOf("system")
     var rev by mutableIntStateOf(0)
-    fun load(ctx: Context) { wall = ctx.getSharedPreferences("set", 0).getString("wall", "Aurora")!! }
-    fun set(ctx: Context, w: String) { wall = w; ctx.getSharedPreferences("set", 0).edit().putString("wall", w).apply() }
+    fun load(ctx: Context) { val p = ctx.getSharedPreferences("set", 0); wall = p.getString("wall", "Aurora")!!; theme = p.getString("theme", "system")!! }
+    fun set(ctx: Context, w: String) { wall = w; ctx.getSharedPreferences("set", 0).edit().putString("wall", w).apply(); rev++ }
+    fun setTheme(ctx: Context, value: String) { theme = value; ctx.getSharedPreferences("set", 0).edit().putString("theme", value).apply(); rev++ }
 }

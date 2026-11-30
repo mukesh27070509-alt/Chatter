@@ -46,6 +46,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.*
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
@@ -68,6 +69,8 @@ import kotlinx.coroutines.launch
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.*
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.qrcode.QRCodeWriter
 import kotlin.math.abs
 import kotlin.math.sqrt
 
@@ -81,6 +84,7 @@ class MainActivity : ComponentActivity() {
 
 // ---------- theme: follows the phone's light / dark mode ----------
 val LocalDark = compositionLocalOf { true }
+object ActiveChat { var address by mutableStateOf("") }
 @Composable fun ink() = if (LocalDark.current) Color.White else Color(0xFF0F172A)
 
 val Presets = linkedMapOf(
@@ -315,7 +319,8 @@ fun BoxScope.FabMenu(hidden: Boolean) {
 fun Backdrop() {
     val d = LocalDark.current
     val ctx = LocalContext.current
-    val w = Prefs.wall
+    val chatAddr = ActiveChat.address
+    val w = if (chatAddr.isNotBlank()) Store.chatWallpaper(ctx, chatAddr).ifBlank { Prefs.wall } else Prefs.wall
     if (w == "system") { // the real phone wallpaper shows through the transparent window
         Box(Modifier.fillMaxSize().background(Color.Black.copy(if (d) .35f else .05f))); return
     }
@@ -349,7 +354,8 @@ fun Backdrop() {
 fun App() {
     val ctx = LocalContext.current
     val act = ctx as Activity
-    val dark = isSystemInDarkTheme()
+    val systemDark = isSystemInDarkTheme()
+    val dark = when (Prefs.theme) { "light" -> false; "dark" -> true; else -> systemDark }
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { Store.tick++ }
     var signedIn by remember { mutableStateOf(Online.authenticated(ctx)) }
     LaunchedEffect(Unit) {
@@ -361,7 +367,7 @@ fun App() {
         signedIn = Online.authenticated(ctx)
         if (signedIn) startOnline(ctx)
     }
-    LaunchedEffect(Prefs.wall, dark) {
+    LaunchedEffect(Prefs.wall, Prefs.theme, dark) {
         if (Prefs.wall == "system") {
             act.window.addFlags(WindowManager.LayoutParams.FLAG_SHOW_WALLPAPER)
             act.window.setBackgroundDrawable(ColorDrawable(0))
@@ -460,60 +466,70 @@ data class Thr(val k: String, val addr: String, val last: Msg?)
 fun Threads(onOpen: (String) -> Unit, onSettings: () -> Unit) {
     val ctx = LocalContext.current
     var showArchived by remember { mutableStateOf(false) }
+    var query by remember { mutableStateOf("") }
+    var folder by remember { mutableStateOf("All") }
+    var newFolder by remember { mutableStateOf("") }
+    var folderDialog by remember { mutableStateOf(false) }
     val pins = remember(Store.tick) { Store.pinned(ctx) }
     val arch = remember(Store.tick) { Store.archived(ctx) }
     val allThreads = remember(Store.tick) {
-        val all = Store.all(ctx)
-        val byKey = all.groupBy { key(it.address) }
+        val all = Store.all(ctx); val byKey = all.groupBy { key(it.address) }
         (Store.chats(ctx) + all.map { it.address }).distinctBy { key(it) }.map { a ->
-            val last = byKey[key(a)]?.maxByOrNull { it.date }
-            Thr(key(a), last?.address ?: a, last)
+            val last = byKey[key(a)]?.maxByOrNull { it.date }; Thr(key(a), last?.address ?: a, last)
         }
     }
     val archivedCount = allThreads.count { it.k in arch }
+    val folders = remember(Store.tick) { Store.folderNames(ctx) }
     val threads = allThreads.filter { (it.k in arch) == showArchived }
-        .sortedWith(compareByDescending<Thr> { it.k in pins }.thenByDescending { it.last?.date ?: 0L })
-    val openNow by rememberUpdatedState(onOpen)
-    val settingsNow by rememberUpdatedState(onSettings)
+        .filter { folder == "All" || Store.folder(ctx, it.addr) == folder }
+        .filter { t -> query.isBlank() || (Contacts.name(ctx, t.addr) ?: t.addr).contains(query, true) || Store.all(ctx).any { key(it.address) == t.k && it.body.contains(query, true) } }
+        .sortedWith(compareByDescending<Thr> { it.k in pins }.thenByDescending { Store.isUnread(ctx, it.addr) }.thenByDescending { it.last?.date ?: 0L })
+    val openNow by rememberUpdatedState(onOpen); val settingsNow by rememberUpdatedState(onSettings)
     BackHandler(showArchived) { showArchived = false }
     LaunchedEffect(showArchived, archivedCount) {
         Overlay.fabBottom = 0.dp; Overlay.menu = false
         Overlay.items = listOf(FabItem("✎", "New chat") { openNow("") },
-            if (!showArchived) FabItem("🗄", "Archived ($archivedCount)") { showArchived = true }
-            else FabItem("‹", "All chats") { showArchived = false },
-            FabItem("⚙", "Settings") { settingsNow() })
+            if (!showArchived) FabItem("🗄", "Archived ($archivedCount)") { showArchived = true } else FabItem("‹", "All chats") { showArchived = false },
+            FabItem("📁", "New folder") { folderDialog = true }, FabItem("⚙", "Settings") { settingsNow() })
     }
-    val st = rememberLazyListState()
-    val (jelly, conn) = rememberJelly()
-    Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().padding(16.dp)) {
-        Text(if (showArchived) "Archived" else "Messages",
-            Modifier.fillMaxWidth().glass(RoundedCornerShape(28.dp)).padding(horizontal = 22.dp, vertical = 16.dp), 26.sp, FontWeight.Bold)
-        Spacer(Modifier.height(12.dp))
-        if (threads.isEmpty()) Box(Modifier.fillMaxSize(), Alignment.Center) {
-            Text(if (showArchived) "No archived chats" else "No messages yet\nTap + to start", alpha = .6f)
+    if (folderDialog) {
+        androidx.compose.ui.window.Dialog(onDismissRequest = { folderDialog = false }) {
+            Column(Modifier.fillMaxWidth().glass(RoundedCornerShape(24.dp)).padding(20.dp)) {
+                Text("Create chat folder", size = 19.sp, weight = FontWeight.Bold)
+                GlassField(newFolder, { newFolder = it }, "Folder name", Modifier.fillMaxWidth().padding(top = 12.dp))
+                Text("Create", Modifier.fillMaxWidth().padding(top = 12.dp).springClick { Store.addFolder(ctx, newFolder); folder = newFolder.trim(); newFolder = ""; folderDialog = false }.glass(RoundedCornerShape(14.dp)).padding(12.dp), weight = FontWeight.SemiBold)
+            }
         }
-        LazyColumn(Modifier.nestedScroll(conn), st, contentPadding = PaddingValues(bottom = 100.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)) {
+    }
+    val st = rememberLazyListState(); val (jelly, conn) = rememberJelly()
+    Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().padding(16.dp)) {
+        Text(if (showArchived) "Archived chats" else "Messages", Modifier.fillMaxWidth().glass(RoundedCornerShape(28.dp)).padding(horizontal = 22.dp, vertical = 14.dp), 25.sp, FontWeight.Bold)
+        GlassField(query, { query = it }, "Search conversations and messages", Modifier.fillMaxWidth().padding(top = 10.dp))
+        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+            folders.forEach { f -> Text(f, Modifier.springClick { folder = f }.glass(RoundedCornerShape(18.dp), if (folder == f) Color(0xFF40C4FF) else null).padding(horizontal = 13.dp, vertical = 8.dp), 12.sp, FontWeight.Medium) }
+            if (!showArchived) Text("Archived", Modifier.springClick { showArchived = true }.glass(RoundedCornerShape(18.dp)).padding(horizontal = 13.dp, vertical = 8.dp), 12.sp)
+        }
+        if (threads.isEmpty()) Box(Modifier.fillMaxSize(), Alignment.Center) { Text(if (showArchived) "No archived chats" else "No matching conversations", alpha = .6f) }
+        LazyColumn(Modifier.weight(1f).nestedScroll(conn), st, contentPadding = PaddingValues(bottom = 100.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             itemsIndexed(threads, key = { _, t -> t.k }) { i, t ->
-                val name = Contacts.name(ctx, t.addr) ?: t.addr
-                val isArch = t.k in arch
-                Column(Modifier.fillMaxWidth()
-                    .animateItemPlacement(spring(Spring.DampingRatioMediumBouncy, Spring.StiffnessMediumLow))
-                    .jelly(jelly, i, st)
-                    .springClickLong({
-                        Overlay.sheet = Sheet(name, buildList {
-                            if (!isArch) add(Act(if (t.k in pins) "Unpin" else "Pin to top") { Store.togglePin(ctx, t.addr) })
-                            add(Act(if (isArch) "Unarchive" else "Archive") { Store.toggleArchive(ctx, t.addr) })
-                            add(Act("Clear chat") { Store.clearChat(ctx, t.addr) })
-                            add(Act("Delete chat", true) { Store.deleteChat(ctx, t.addr) })
-                        })
-                    }) { onOpen(t.addr) }
-                    .glass(RoundedCornerShape(22.dp)).padding(16.dp)) {
-                    Row {
-                        Text((if (t.k in pins) "📌 " else "") + name, Modifier.weight(1f), 17.sp, FontWeight.SemiBold, maxLines = 1)
-                        if (t.last != null) Text(SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(t.last.date)), size = 12.sp, alpha = .6f)
+                val name = Contacts.name(ctx, t.addr) ?: t.addr; val isArch = t.k in arch
+                Column(Modifier.fillMaxWidth().animateItemPlacement(spring(Spring.DampingRatioMediumBouncy, Spring.StiffnessMediumLow)).jelly(jelly, i, st)
+                    .springClickLong({ Overlay.sheet = Sheet(name, buildList {
+                        if (!isArch) add(Act(if (t.k in pins) "Unpin" else "Pin to top") { Store.togglePin(ctx, t.addr) })
+                        add(Act(if (isArch) "Unarchive" else "Archive") { Store.toggleArchive(ctx, t.addr) })
+                        add(Act(if (Store.isMuted(ctx, t.addr)) "Unmute conversation" else "Mute conversation") { Store.toggleMute(ctx, t.addr) })
+                        add(Act(if (Store.isUnread(ctx, t.addr)) "Mark as read" else "Mark as unread") { Store.toggleUnread(ctx, t.addr) })
+                        add(Act("Move to folder") { Overlay.sheet = Sheet("Move to folder", Store.folderNames(ctx).map { f -> Act(f) { Store.setFolder(ctx, t.addr, f) } }) })
+                        add(Act("Clear chat") { Store.clearChat(ctx, t.addr) })
+                        add(Act("Delete chat", true) { Store.deleteChat(ctx, t.addr) })
+                    }) }) { Store.setUnread(ctx, t.addr, false); onOpen(t.addr) }
+                    .glass(RoundedCornerShape(22.dp)).padding(15.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text((if (t.k in pins) "📌 " else "") + (if (Store.isUnread(ctx, t.addr)) "● " else "") + (if (Store.isMuted(ctx, t.addr)) "🔕 " else "") + name, Modifier.weight(1f), 16.sp, FontWeight.SemiBold, maxLines = 1)
+                        t.last?.let { Text(SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(it.date)), size = 11.sp, alpha = .6f) }
                     }
-                    Text(t.last?.body ?: "No messages", size = 14.sp, alpha = .7f, maxLines = 1)
+                    Text(t.last?.body ?: "No messages", size = 13.sp, alpha = .7f, maxLines = 1)
+                    Text(Store.folder(ctx, t.addr), size = 10.sp, alpha = .45f)
                 }
             }
         }
@@ -525,9 +541,14 @@ fun Chat(initial: String, onBack: () -> Unit) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     var to by remember { mutableStateOf(initial) }
+    SideEffect { ActiveChat.address = if (initial.isNotBlank()) to else "" }
+    DisposableEffect(Unit) { onDispose { ActiveChat.address = "" } }
     var picked by remember { mutableStateOf(initial.isNotEmpty()) }
     var ch by remember { mutableIntStateOf(if (initial.startsWith("@")) 1 else 0) }
-    var text by remember { mutableStateOf("") }
+    var text by remember { mutableStateOf(if (initial.isNotEmpty()) Store.draft(ctx, initial) else "") }
+    val selectedIds = remember { mutableStateListOf<Long>() }
+    var searchMessages by remember { mutableStateOf(false) }
+    var messageQuery by remember { mutableStateOf("") }
     var replyTo by remember { mutableStateOf<Msg?>(null) }
     var attachMenu by remember { mutableStateOf(false) }
     var recording by remember { mutableStateOf(false) }
@@ -535,8 +556,8 @@ fun Chat(initial: String, onBack: () -> Unit) {
     var voiceFile by remember { mutableStateOf<File?>(null) }
     val st = rememberLazyListState()
     val (jelly, conn) = rememberJelly()
-    val msgs = remember(Store.tick, to) {
-        if (to.isEmpty()) emptyList() else Store.all(ctx).filter { key(it.address) == key(to) }.sortedByDescending { it.date }
+    val msgs = remember(Store.tick, to, messageQuery) {
+        if (to.isEmpty()) emptyList() else Store.all(ctx).filter { key(it.address) == key(to) && (messageQuery.isBlank() || it.body.contains(messageQuery, true)) }.sortedByDescending { it.date }
     }
     val sugg = remember(to, picked, ch, Store.tick) { if (!picked && ch == 0) Contacts.search(ctx, to.trim()) else emptyList() }
     val showRow = !picked && (if (ch == 1) to.isNotBlank() else to.count { it.isDigit() } >= 3)
@@ -562,15 +583,23 @@ fun Chat(initial: String, onBack: () -> Unit) {
         onDispose { runCatching { activeRecorder?.stop() }; runCatching { activeRecorder?.release() }; activeFile?.delete() }
     }
 
-    LaunchedEffect(picked, ch, pinned, archived) {
+    LaunchedEffect(picked, ch, pinned, archived, Store.tick) {
         Overlay.fabBottom = 74.dp; Overlay.menu = false
         Overlay.items = if (!picked) listOf(FabItem("⇄", if (ch == 0) "Use Online (username)" else "Use SMS (no internet)") { ch = 1 - ch })
         else listOf(
             FabItem("📌", if (pinned) "Unpin" else "Pin") { Store.togglePin(ctx, toNow) },
             FabItem("🗄", if (archived) "Unarchive" else "Archive") { Store.toggleArchive(ctx, toNow); if (!archived) backNow() },
+            FabItem("🔕", if (Store.isMuted(ctx, toNow)) "Unmute" else "Mute") { Store.toggleMute(ctx, toNow) },
+            FabItem("◷", "Disappearing messages") { Overlay.sheet = Sheet("Disappearing messages", listOf(Act("Off") { Store.setDisappearing(ctx, toNow, 0) }, Act("24 hours") { Store.setDisappearing(ctx, toNow, 86400) }, Act("7 days") { Store.setDisappearing(ctx, toNow, 604800) }, Act("90 days") { Store.setDisappearing(ctx, toNow, 7776000) })) },
+            FabItem("🔔", "Notification sound") { Overlay.sheet = Sheet("Notification sound", listOf("default", "chime", "bell", "silent").map { sound -> Act(sound) { Store.setNotificationSound(ctx, toNow, sound) } }) },
+            FabItem("🎨", "Chat wallpaper") { Overlay.sheet = Sheet("Chat wallpaper", listOf(Act("Use app wallpaper") { Store.setChatWallpaper(ctx, toNow, "") }, *Presets.keys.map { preset -> Act(preset) { Store.setChatWallpaper(ctx, toNow, preset) } }.toTypedArray())) },
+            FabItem("🚫", if (Store.isBlocked(ctx, toNow)) "Unblock user" else "Block user") { Store.toggleBlock(ctx, toNow); if (!Store.isBlocked(ctx, toNow)) backNow() },
+            FabItem("⚑", "Report user") { Store.reportUser(ctx, toNow) },
             FabItem("🧹", "Clear chat") { Overlay.sheet = Sheet("Remove all messages in this chat?", listOf(Act("Clear chat", true) { Store.clearChat(ctx, toNow) })) },
             FabItem("🗑", "Delete chat") { Overlay.sheet = Sheet("Delete this chat?", listOf(Act("Delete chat", true) { Store.deleteChat(ctx, toNow); backNow() })) })
     }
+
+    LaunchedEffect(text, to) { if (to.isNotBlank()) Store.saveDraft(ctx, to, text) }
 
     fun doSend() {
         if (text.isBlank() || to.isBlank()) return
@@ -584,7 +613,7 @@ fun Chat(initial: String, onBack: () -> Unit) {
             val sender = if (replyTo!!.sent) "You" else "@${Online.norm(to)}"
             "↪ $sender: $selectedText\n$typed"
         } else typed
-        text = ""; replyTo = null
+        text = ""; Store.saveDraft(ctx, to, ""); replyTo = null
         if (to.startsWith("@")) Store.sendOnline(ctx, to, outgoing) else Store.send(ctx, to.trim(), typed)
         scope.launch { st.animateScrollToItem(0) }
     }
@@ -603,15 +632,26 @@ fun Chat(initial: String, onBack: () -> Unit) {
         }
         LazyColumn(Modifier.weight(1f).nestedScroll(conn).padding(vertical = 8.dp), st, reverseLayout = true, verticalArrangement = Arrangement.spacedBy(6.dp)) {
             itemsIndexed(msgs, key = { _, m -> m.id }) { i, m ->
-                Bubble(m, m.id > System.currentTimeMillis() - 5000, Modifier.animateItemPlacement(spring(Spring.DampingRatioNoBouncy, Spring.StiffnessMediumLow)).jelly(jelly, i, st).swipeToReply { replyTo = m }) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                if (selectedIds.isNotEmpty()) Text(if (m.id in selectedIds) "☑" else "□", Modifier.padding(8.dp).springClick { if (m.id in selectedIds) selectedIds.remove(m.id) else selectedIds.add(m.id) }, 20.sp)
+                Bubble(m, m.id > System.currentTimeMillis() - 5000, Modifier.weight(1f).animateItemPlacement(spring(Spring.DampingRatioNoBouncy, Spring.StiffnessMediumLow)).jelly(jelly, i, st).swipeToReply { if (selectedIds.isEmpty()) replyTo = m else if (m.id in selectedIds) selectedIds.remove(m.id) else selectedIds.add(m.id) }, onTap = { if (selectedIds.isNotEmpty()) { if (m.id in selectedIds) selectedIds.remove(m.id) else selectedIds.add(m.id) } }) {
                     val online = m.ch == 1 || m.address.startsWith("@")
                     Overlay.sheet = Sheet("Message", buildList {
                         add(Act("Reply") { replyTo = m })
+                        add(Act("Select message") { selectedIds.add(m.id) })
                         add(Act("Copy") { ctx.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("message", m.body)) })
                         if (online) { add(Act("Delete for me") { Store.deleteMsg(ctx, m.id) }); add(Act("Delete for everyone", true) { Store.deleteForEveryone(ctx, m) }) }
                         else add(Act("Delete", true) { Store.deleteMsg(ctx, m.id) })
                     })
                 }
+                }
+            }
+        }
+        AnimatedVisibility(selectedIds.isNotEmpty(), enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
+            Row(Modifier.fillMaxWidth().padding(vertical = 5.dp).glass(RoundedCornerShape(16.dp)).padding(8.dp), horizontalArrangement = Arrangement.SpaceEvenly) {
+                Text("Copy", Modifier.springClick { val chosen = msgs.filter { it.id in selectedIds }.joinToString("\n") { it.body }; ctx.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("messages", chosen)); selectedIds.clear() }.padding(8.dp))
+                Text("Delete", Modifier.springClick { selectedIds.toList().forEach { Store.deleteMsg(ctx, it) }; selectedIds.clear() }.padding(8.dp))
+                Text("Cancel", Modifier.springClick { selectedIds.clear() }.padding(8.dp))
             }
         }
         AnimatedVisibility(replyTo != null, enter = expandVertically(spring(Spring.DampingRatioNoBouncy, Spring.StiffnessMedium)) + fadeIn(tween(120)), exit = shrinkVertically(tween(130)) + fadeOut(tween(90))) {
@@ -634,6 +674,7 @@ fun Chat(initial: String, onBack: () -> Unit) {
                 AttachmentOption("🎵", "Audio") { attachMenu = false; audioPicker.launch("audio/*") }
             }
         }
+        if (Store.isBlocked(ctx, to)) Text("This user is blocked. Unblock them from chat options to send messages.", Modifier.fillMaxWidth().padding(8.dp), 12.sp, alpha = .7f)
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
             if (ch == 1) Box(Modifier.size(44.dp).glassButton(CircleShape, if (attachMenu) Color(0xFF40C4FF) else null) { attachMenu = !attachMenu }, Alignment.Center) { Text("＋", size = 25.sp) }
             GlassField(text, { text = it }, "Message", Modifier.weight(1f))
@@ -708,7 +749,7 @@ private fun replyDisplayText(body: String): String {
 }
 
 @Composable
-fun Bubble(m: Msg, fresh: Boolean, modifier: Modifier, onLong: () -> Unit) {
+fun Bubble(m: Msg, fresh: Boolean, modifier: Modifier, onTap: () -> Unit = {}, onLong: () -> Unit) {
     val ctx = LocalContext.current
     val sc = remember { Animatable(if (fresh) .4f else 1f) }
     LaunchedEffect(Unit) { if (fresh) sc.animateTo(1f, spring(Spring.DampingRatioMediumBouncy, Spring.StiffnessMediumLow)) }
@@ -728,7 +769,7 @@ fun Bubble(m: Msg, fresh: Boolean, modifier: Modifier, onLong: () -> Unit) {
             }
         } else {
             val isReply = m.body.startsWith("↪ ") && m.body.contains("\n")
-            Column(Modifier.widthIn(max = 290.dp).springClickLong(onLong) {}
+            Column(Modifier.widthIn(max = 290.dp).springClickLong(onLong, onTap)
                 .glass(RoundedCornerShape(21.dp), if (m.sent) Color(0xFF40C4FF) else null).padding(horizontal = 14.dp, vertical = 9.dp)) {
                 if (isReply) {
                     val quote = m.body.substringBefore("\n").removePrefix("↪ ")
@@ -766,7 +807,10 @@ fun SettingsPanel(onClose: () -> Unit, onSignOut: () -> Unit) {
     Box(Modifier.fillMaxSize().imePadding().pointerInput(Unit) { detectTapGestures { onClose() } }, Alignment.Center) {
         Column(Modifier.statusBarsPadding().padding(24.dp).glass(RoundedCornerShape(30.dp))
             .pointerInput(Unit) { detectTapGestures { } }.padding(22.dp).verticalScroll(rememberScrollState())) {
-            Text("Wallpaper", size = 22.sp, weight = FontWeight.Bold)
+            Text("Appearance", size = 22.sp, weight = FontWeight.Bold)
+            Text("Theme", Modifier.padding(top = 8.dp), 13.sp, alpha = .7f)
+            Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) { listOf("system", "light", "dark").forEach { mode -> Text(mode.replaceFirstChar { it.uppercase() }, Modifier.weight(1f).springClick { Prefs.setTheme(ctx, mode) }.glass(RoundedCornerShape(14.dp), if (Prefs.theme == mode) Color(0xFF40C4FF) else null).padding(10.dp), 12.sp) } }
+            Text("Wallpaper", Modifier.padding(top = 18.dp), 22.sp, FontWeight.Bold)
             Text("Colours follow your phone's light / dark mode.", Modifier.padding(top = 4.dp, bottom = 16.dp), 13.sp, alpha = .65f)
             Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
                 Presets.forEach { (n, c) ->
@@ -783,6 +827,11 @@ fun SettingsPanel(onClose: () -> Unit, onSignOut: () -> Unit) {
             Option("Choose a photo…", Prefs.wall == "custom") {
                 picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
             }
+            Text("Profile QR sharing", Modifier.padding(top = 22.dp), 18.sp, FontWeight.Bold)
+            val profilePayload = "chatter://profile/@${Online.user(ctx)}"
+            val qrBitmap = remember(profilePayload) { runCatching { val matrix = QRCodeWriter().encode(profilePayload, BarcodeFormat.QR_CODE, 420, 420); Bitmap.createBitmap(420, 420, Bitmap.Config.ARGB_8888).also { b -> for (x in 0 until 420) for (y in 0 until 420) b.setPixel(x, y, if (matrix[x, y]) android.graphics.Color.BLACK else android.graphics.Color.WHITE) } }.getOrNull() }
+            qrBitmap?.let { Image(it.asImageBitmap(), null, Modifier.size(150.dp).align(Alignment.CenterHorizontally).padding(8.dp)) }
+            Text("Share profile", Modifier.fillMaxWidth().springClick { val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, profilePayload); ctx.startActivity(Intent.createChooser(send, "Share Chatter profile")) }.glass(RoundedCornerShape(15.dp)).padding(12.dp), 14.sp, FontWeight.SemiBold)
             Text("Online account", Modifier.padding(top = 22.dp), 18.sp, FontWeight.Bold)
             Text("Signed in as @${Online.user(ctx)}", Modifier.padding(top = 4.dp, bottom = 8.dp), 13.sp, alpha = .7f)
             var srv by remember { mutableStateOf(Online.get(ctx, "server").ifEmpty { Online.DEFAULT_SERVER }) }

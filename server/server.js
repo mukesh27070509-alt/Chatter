@@ -9,6 +9,9 @@ const PORT = process.env.PORT || 3000;
 const streams = new Map(); // user -> Set(res)
 const queue = new Map();   // user -> [event] waiting for the user to come online
 const usersFile = path.join(__dirname, 'users.json');
+const reportsFile = path.join(__dirname, 'reports.json');
+let reports = [];
+try { reports = JSON.parse(fs.readFileSync(reportsFile, 'utf8')); } catch (_) { reports = []; }
 let users = {};
 try { users = JSON.parse(fs.readFileSync(usersFile, 'utf8')); } catch (_) { users = {}; }
 const saveUsers = () => fs.writeFileSync(usersFile, JSON.stringify(users, null, 2), { mode: 0o600 });
@@ -100,6 +103,17 @@ http.createServer((req, res) => {
       const cid = Number(j.id); // the sender's message id, shared so both phones can refer to the same message
       const id = Number.isSafeInteger(cid) && cid > 0 ? cid : Date.now() * 1000 + (seq++ % 1000);
       json(res, 200, { ok: true, delivered: deliver(to, { id, from, body, ts: Date.now() }) });
+    });
+  }
+  if (u.pathname === '/report' && req.method === 'POST') {
+    return readJson(req, res, j => {
+      const from = norm(j.from), target = norm(j.target), reason = String(j.reason || 'Abusive account').slice(0, 500);
+      if (!auth(from, j.key)) return json(res, 403, { error: 'Not allowed' });
+      if (!target || target === from) return json(res, 400, { error: 'Choose a valid account to report' });
+      reports.push({ from, target, reason, createdAt: Date.now() });
+      try { fs.writeFileSync(reportsFile, JSON.stringify(reports, null, 2), { mode: 0o600 }); }
+      catch (_) { return json(res, 500, { error: 'Could not save report' }); }
+      return json(res, 200, { ok: true });
     });
   }
   if (u.pathname === '/delete' && req.method === 'POST') { // delete a message on the other phone too
