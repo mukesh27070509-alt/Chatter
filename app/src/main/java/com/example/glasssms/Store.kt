@@ -53,9 +53,10 @@ object Store {
     /** Returns false if a message with this id already exists. */
     @Synchronized fun add(ctx: Context, m: Msg): Boolean {
         val a = load(ctx)
-        for (i in 0 until a.length()) if (a.getJSONObject(i).optLong("i") == m.id) return false
+        for (i in 0 until a.length()) { val o = a.getJSONObject(i); if (o.optLong("i") == m.id && o.getString("a") == m.address) return false }
         a.put(JSONObject().put("i", m.id).put("a", m.address).put("b", m.body).put("d", m.date).put("s", m.sent).put("t", m.status).put("c", m.ch))
         ensureChat(ctx, m.address)
+        if (!m.sent) setFlag(ctx, "a", m.address, false) // new incoming message un-archives the chat
         save(ctx, a)
         return true
     }
@@ -76,12 +77,54 @@ object Store {
         save(ctx, b)
     }
     @Synchronized fun deleteMsg(ctx: Context, id: Long) = keep(ctx) { it.optLong("i") != id }
+    /** The other person deleted message [id] in their chat with us. */
+    @Synchronized fun deleteFrom(ctx: Context, id: Long, addr: String) =
+        keep(ctx) { !(it.optLong("i") == id && key(it.getString("a")) == key(addr)) }
+
+    /** Deletes here, and asks the server to delete it on the other phone too. */
+    fun deleteForEveryone(context: Context, m: Msg) {
+        val ctx = context.applicationContext
+        deleteMsg(ctx, m.id)
+        Thread {
+            var err: String? = null
+            try {
+                val c = URL(Online.server(ctx) + "/delete").openConnection() as HttpURLConnection
+                c.requestMethod = "POST"; c.connectTimeout = 20000; c.readTimeout = 20000; c.doOutput = true
+                c.setRequestProperty("Content-Type", "application/json")
+                val j = JSONObject().put("from", Online.user(ctx)).put("key", Online.key(ctx)).put("to", m.address).put("id", m.id)
+                c.outputStream.use { it.write(j.toString().toByteArray()) }
+                val t = (if (c.responseCode in 200..299) c.inputStream else c.errorStream).bufferedReader().readText()
+                if (!t.trim().startsWith("{")) err = "Deleted here only. Update the server (server.js) to delete on the other phone too."
+                else if (c.responseCode !in 200..299) err = runCatching { JSONObject(t).getString("error") }.getOrDefault("Server error")
+            } catch (e: Exception) { err = "Deleted here, but the server can't be reached to delete it on the other phone." }
+            if (err != null) Handler(Looper.getMainLooper()).post { Toast.makeText(ctx, err, Toast.LENGTH_LONG).show() }
+        }.start()
+    }
+
+    // ----- pin / archive (stored as sets of chat keys) -----
+    private fun flags(ctx: Context, k: String): Set<String> {
+        val a = JSONArray(sp(ctx).getString("f$k", "[]"))
+        return (0 until a.length()).map { a.getString(it) }.toSet()
+    }
+    fun pinned(ctx: Context) = flags(ctx, "p")
+    fun archived(ctx: Context) = flags(ctx, "a")
+    @Synchronized fun setFlag(ctx: Context, k: String, addr: String, on: Boolean) {
+        val s = flags(ctx, k).toMutableSet()
+        if (if (on) s.add(key(addr)) else s.remove(key(addr))) { sp(ctx).edit().putString("f$k", JSONArray(s.toList()).toString()).apply(); bump() }
+    }
+    fun togglePin(ctx: Context, addr: String) = setFlag(ctx, "p", addr, key(addr) !in pinned(ctx))
+    fun toggleArchive(ctx: Context, addr: String) {
+        val on = key(addr) !in archived(ctx)
+        setFlag(ctx, "a", addr, on)
+        if (on) setFlag(ctx, "p", addr, false) // archived chats are not pinned
+    }
     /** Removes the messages but keeps the (empty) chat. */
     @Synchronized fun clearChat(ctx: Context, addr: String) = keep(ctx) { key(it.getString("a")) != key(addr) }
     /** Removes messages and the chat itself. */
     @Synchronized fun deleteChat(ctx: Context, addr: String) {
         clearChat(ctx, addr)
         sp(ctx).edit().putString("c", JSONArray(chats(ctx).filter { key(it) != key(addr) }).toString()).apply()
+        setFlag(ctx, "p", addr, false); setFlag(ctx, "a", addr, false)
         bump()
     }
 
@@ -117,7 +160,7 @@ object Store {
                 val c = URL("$server/send").openConnection() as HttpURLConnection
                 c.requestMethod = "POST"; c.connectTimeout = 20000; c.readTimeout = 20000; c.doOutput = true
                 c.setRequestProperty("Content-Type", "application/json")
-                val j = JSONObject().put("from", me).put("key", Online.key(ctx)).put("to", addr).put("body", body)
+                val j = JSONObject().put("from", me).put("key", Online.key(ctx)).put("to", addr).put("body", body).put("id", id)
                 c.outputStream.use { it.write(j.toString().toByteArray()) }
                 if (c.responseCode in 200..299) delivered = JSONObject(c.inputStream.bufferedReader().readText()).optBoolean("delivered")
                 else err = runCatching { JSONObject(c.errorStream.bufferedReader().readText()).getString("error") }.getOrDefault("Server error ${c.responseCode}")

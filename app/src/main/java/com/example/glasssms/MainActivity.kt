@@ -31,9 +31,9 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
-import androidx.compose.ui.draw.BlurredEdgeTreatment
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -42,6 +42,9 @@ import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.TextStyle
@@ -55,6 +58,7 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.*
 import kotlin.math.abs
+import kotlin.math.sqrt
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -82,6 +86,97 @@ fun Modifier.glass(shape: Shape, tint: Color? = null): Modifier = composed {
     clip(shape)
         .background(Brush.verticalGradient(listOf(t.copy(if (d) .26f else .62f), t.copy(if (d) .08f else .30f))))
         .border(1.dp, Brush.linearGradient(listOf(Color.White.copy(.9f), Color.White.copy(.05f), Color.White.copy(.4f), Color.White.copy(.05f))), shape)
+}
+
+// ---------- refraction physics ----------
+/** Each glass button registers a "lens" (x, y, radius, strength). Android 13+ bends the pixels beneath it with a shader. */
+object Lens {
+    private val m = mutableStateMapOf<Int, FloatArray>()
+    private var n = 0
+    fun nextId() = n++
+    fun put(id: Int, v: FloatArray) { m[id] = v }
+    fun remove(id: Int) { m.remove(id) }
+    fun packed(): FloatArray {
+        val out = FloatArray(24)
+        m.values.sortedByDescending { it[3] }.take(6).forEachIndexed { i, v -> v.copyInto(out, i * 4) }
+        return out
+    }
+}
+
+object LensFx { // only touched on Android 13+
+    private val shader by lazy {
+        android.graphics.RuntimeShader("""
+            uniform shader content;
+            uniform float4 lens[6];
+            half4 main(float2 p) {
+                float2 q = p;
+                float2 ca = float2(0.0);
+                for (int i = 0; i < 6; i++) {
+                    float s = lens[i].w;
+                    if (s > 0.001) {
+                        float2 d = p - lens[i].xy;
+                        float r = lens[i].z;
+                        float dist = length(d);
+                        if (dist < r) {
+                            float t = dist / r;
+                            q = lens[i].xy + d * (1.0 - s * (1.0 - t * t));
+                            ca = d / max(dist, 0.001) * s * 6.0 * t * t * t;
+                        }
+                    }
+                }
+                half4 base = content.eval(q);
+                half4 rr = content.eval(q + ca);
+                half4 bb = content.eval(q - ca);
+                return half4(rr.r, base.g, bb.b, base.a);
+            }
+        """)
+    }
+    fun effect(data: FloatArray): androidx.compose.ui.graphics.RenderEffect {
+        shader.setFloatUniform("lens", data)
+        return android.graphics.RenderEffect.createRuntimeShaderEffect(shader, "content").asComposeRenderEffect()
+    }
+}
+
+/**
+ * Dynamic glass button: spring squash with overshoot, a specular highlight that slides to your finger,
+ * and (Android 13+) real refraction that swells while pressed and settles with the spring.
+ */
+fun Modifier.glassButton(shape: Shape, tint: Color? = null, lens: Boolean = true, onClick: () -> Unit): Modifier = composed {
+    val haptic = LocalHapticFeedback.current
+    val cb by rememberUpdatedState(onClick)
+    var pressed by remember { mutableStateOf(false) }
+    var touch by remember { mutableStateOf(Offset(.3f, .2f)) }
+    val p = animateFloatAsState(if (pressed) 1f else 0f, spring(Spring.DampingRatioMediumBouncy, 380f), label = "gp")
+    val hx = animateFloatAsState(touch.x, spring(Spring.DampingRatioLowBouncy, Spring.StiffnessLow), label = "hx")
+    val hy = animateFloatAsState(touch.y, spring(Spring.DampingRatioLowBouncy, Spring.StiffnessLow), label = "hy")
+    val id = remember { Lens.nextId() }
+    val holder = remember { arrayOfNulls<LayoutCoordinates>(1) }
+    val push = {
+        val c = holder[0]
+        if (lens && Build.VERSION.SDK_INT >= 33 && c != null && c.isAttached) {
+            val pos = c.positionInRoot(); val w = c.size.width.toFloat(); val h = c.size.height.toFloat()
+            Lens.put(id, floatArrayOf(pos.x + w / 2f, pos.y + h / 2f, sqrt(w * w + h * h) / 2f * .8f, (.09f + .36f * p.value).coerceIn(0f, .5f)))
+        }
+    }
+    LaunchedEffect(Unit) { snapshotFlow { p.value }.collect { push() } }
+    DisposableEffect(Unit) { onDispose { Lens.remove(id) } }
+    this.onGloballyPositioned { holder[0] = it; push() }
+        .graphicsLayer { val sc = 1f - .12f * p.value; scaleX = sc; scaleY = sc }
+        .pointerInput(Unit) {
+            detectTapGestures(
+                onPress = { o ->
+                    touch = Offset(o.x / size.width, o.y / size.height); pressed = true
+                    tryAwaitRelease()
+                    pressed = false; touch = Offset(.3f, .2f)
+                },
+                onTap = { haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove); cb() })
+        }
+        .glass(shape, tint)
+        .drawBehind {
+            val a = .28f + .25f * p.value.coerceIn(0f, 1f)
+            drawRect(Brush.radialGradient(listOf(Color.White.copy(a), Color.Transparent),
+                center = Offset(hx.value * size.width, hy.value * size.height), radius = size.maxDimension * .75f))
+        }
 }
 
 // ---------- spring helpers ----------
@@ -145,9 +240,18 @@ fun GlassField(value: String, onChange: (String) -> Unit, hint: String, modifier
     }
 }
 
-// ---------- action sheet (message menu, chat menu) ----------
+// ---------- overlays: action sheet + floating options menu (bottom-right) ----------
 data class Act(val label: String, val danger: Boolean = false, val run: () -> Unit)
 data class Sheet(val title: String, val acts: List<Act>)
+data class FabItem(val icon: String, val label: String, val run: () -> Unit)
+
+/** Anything that sits on top of the app. While one is open, the screen behind it blurs. */
+object Overlay {
+    var sheet by mutableStateOf<Sheet?>(null)
+    var menu by mutableStateOf(false)
+    var items by mutableStateOf<List<FabItem>>(emptyList())
+    var fabBottom by mutableStateOf(0.dp)
+}
 
 @Composable
 fun SheetHost(sheet: Sheet?, onDismiss: () -> Unit) {
@@ -157,17 +261,40 @@ fun SheetHost(sheet: Sheet?, onDismiss: () -> Unit) {
     AnimatedVisibility(sheet != null,
         enter = fadeIn() + slideInVertically(spring(Spring.DampingRatioLowBouncy, Spring.StiffnessMediumLow)) { it },
         exit = fadeOut() + slideOutVertically { it }) {
-        if (cur != null) Box(Modifier.fillMaxSize().background(Color.Black.copy(.4f))
-            .pointerInput(Unit) { detectTapGestures { onDismiss() } }, Alignment.BottomCenter) {
+        if (cur != null) Box(Modifier.fillMaxSize().pointerInput(Unit) { detectTapGestures { onDismiss() } }, Alignment.BottomCenter) {
             Column(Modifier.navigationBarsPadding().padding(16.dp).fillMaxWidth().glass(RoundedCornerShape(28.dp))
                 .pointerInput(Unit) { detectTapGestures { } }.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(cur.title, Modifier.padding(8.dp), 14.sp, FontWeight.SemiBold, alpha = .6f, maxLines = 1)
+                Text(cur.title, Modifier.padding(8.dp), 14.sp, FontWeight.SemiBold, alpha = .7f)
                 cur.acts.forEach { a ->
-                    Text(a.label, Modifier.fillMaxWidth().springClick { onDismiss(); a.run() }
-                        .glass(RoundedCornerShape(18.dp), if (a.danger) Color(0xFFFF5252) else null).padding(14.dp), 16.sp, FontWeight.Medium)
+                    Text(a.label, Modifier.fillMaxWidth().glassButton(RoundedCornerShape(18.dp), if (a.danger) Color(0xFFFF5252) else null, lens = false) { onDismiss(); a.run() }
+                        .padding(14.dp), 16.sp, FontWeight.Medium)
                 }
                 Text("Cancel", Modifier.fillMaxWidth().springClick(onDismiss).padding(12.dp), alpha = .7f)
             }
+        }
+    }
+}
+
+@Composable
+fun BoxScope.FabMenu(hidden: Boolean) {
+    val items = Overlay.items
+    val open = Overlay.menu
+    if (hidden || items.isEmpty()) return
+    val rot by animateFloatAsState(if (open) 45f else 0f, spring(Spring.DampingRatioMediumBouncy, Spring.StiffnessMedium), label = "rot")
+    Column(Modifier.align(Alignment.BottomEnd).navigationBarsPadding().imePadding()
+        .padding(end = 16.dp, bottom = 16.dp + Overlay.fabBottom),
+        horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        items.forEachIndexed { i, fi ->
+            AnimatedVisibility(open,
+                enter = fadeIn() + scaleIn(spring(Spring.DampingRatioMediumBouncy, Spring.StiffnessMedium), initialScale = .4f, transformOrigin = TransformOrigin(1f, 1f)) +
+                    slideInVertically(spring(Spring.DampingRatioMediumBouncy, Spring.StiffnessMediumLow)) { full -> full * (items.size - i) },
+                exit = fadeOut() + scaleOut(targetScale = .5f, transformOrigin = TransformOrigin(1f, 1f))) {
+                Text("${fi.icon}  ${fi.label}", Modifier.glassButton(RoundedCornerShape(26.dp)) { Overlay.menu = false; fi.run() }
+                    .padding(horizontal = 20.dp, vertical = 13.dp), 15.sp, FontWeight.Medium)
+            }
+        }
+        Box(Modifier.size(62.dp).glassButton(CircleShape, Color(0xFF40C4FF)) { Overlay.menu = !Overlay.menu }, Alignment.Center) {
+            Text("+", Modifier.graphicsLayer { rotationZ = rot }, 30.sp, FontWeight.Light)
         }
     }
 }
@@ -233,17 +360,34 @@ fun App() {
     var open by remember { mutableStateOf<String?>(null) }
     var showSettings by remember { mutableStateOf(false) }
     val closeSettings = { showSettings = false; startOnline(ctx, kick = true) }
+    BackHandler(open != null) { open = null }
     BackHandler(showSettings) { closeSettings() }
-    BackHandler(open != null && !showSettings) { open = null }
+    BackHandler(Overlay.menu) { Overlay.menu = false }
+    BackHandler(Overlay.sheet != null) { Overlay.sheet = null }
+
+    val overlay = showSettings || Overlay.menu || Overlay.sheet != null
+    val blurR by animateDpAsState(if (overlay) 22.dp else 0.dp, spring(Spring.DampingRatioNoBouncy, Spring.StiffnessLow), label = "blur")
+    val dim by animateFloatAsState(if (overlay) (if (Build.VERSION.SDK_INT >= 31) .28f else .55f) else 0f, label = "dim")
+    val lensMod = if (Build.VERSION.SDK_INT >= 33) Modifier.graphicsLayer { renderEffect = LensFx.effect(Lens.packed()) } else Modifier
+
     CompositionLocalProvider(LocalDark provides dark) {
         Box(Modifier.fillMaxSize()) {
-            Backdrop()
-            AnimatedContent(open, label = "nav", transitionSpec = {
-                val fwd = targetState != null
-                val sp = spring<IntOffset>(Spring.DampingRatioLowBouncy, Spring.StiffnessMedium)
-                (slideInHorizontally(sp) { if (fwd) it else -it / 3 } + fadeIn()) togetherWith
-                    (slideOutHorizontally(sp) { if (fwd) -it / 3 else it } + fadeOut())
-            }) { o -> if (o == null) Threads({ open = it }, { showSettings = true }) else Chat(o) { open = null } }
+            // content layer: refraction shader inside, overlay blur outside
+            Box(Modifier.fillMaxSize().blur(blurR)) {
+                Box(Modifier.fillMaxSize().then(lensMod)) {
+                    Backdrop()
+                    AnimatedContent(open, label = "nav", transitionSpec = {
+                        val fwd = targetState != null
+                        val sp = spring<IntOffset>(Spring.DampingRatioLowBouncy, Spring.StiffnessMedium)
+                        (slideInHorizontally(sp) { if (fwd) it else -it / 3 } + fadeIn()) togetherWith
+                            (slideOutHorizontally(sp) { if (fwd) -it / 3 else it } + fadeOut())
+                    }) { o -> if (o == null) Threads({ open = it }, { showSettings = true }) else Chat(o) { open = null } }
+                }
+            }
+            Box(Modifier.fillMaxSize().background(Color.Black.copy(dim)))
+            if (Overlay.menu) Box(Modifier.fillMaxSize().pointerInput(Unit) { detectTapGestures { Overlay.menu = false } })
+            FabMenu(hidden = showSettings || Overlay.sheet != null)
+            SheetHost(Overlay.sheet) { Overlay.sheet = null }
             AnimatedVisibility(showSettings,
                 enter = fadeIn() + scaleIn(spring(Spring.DampingRatioMediumBouncy, Spring.StiffnessMediumLow), initialScale = .8f),
                 exit = fadeOut() + scaleOut(targetScale = .9f)) { SettingsPanel { closeSettings() } }
@@ -257,48 +401,64 @@ data class Thr(val k: String, val addr: String, val last: Msg?)
 @Composable
 fun Threads(onOpen: (String) -> Unit, onSettings: () -> Unit) {
     val ctx = LocalContext.current
-    var sheet by remember { mutableStateOf<Sheet?>(null) }
-    val threads = remember(Store.tick) {
+    var showArchived by remember { mutableStateOf(false) }
+    val pins = remember(Store.tick) { Store.pinned(ctx) }
+    val arch = remember(Store.tick) { Store.archived(ctx) }
+    val allThreads = remember(Store.tick) {
         val all = Store.all(ctx)
         val byKey = all.groupBy { key(it.address) }
         (Store.chats(ctx) + all.map { it.address }).distinctBy { key(it) }.map { a ->
             val last = byKey[key(a)]?.maxByOrNull { it.date }
             Thr(key(a), last?.address ?: a, last)
-        }.sortedByDescending { it.last?.date ?: 0L }
+        }
+    }
+    val archivedCount = allThreads.count { it.k in arch }
+    val threads = allThreads.filter { (it.k in arch) == showArchived }
+        .sortedWith(compareByDescending<Thr> { it.k in pins }.thenByDescending { it.last?.date ?: 0L })
+    val openNow by rememberUpdatedState(onOpen)
+    val settingsNow by rememberUpdatedState(onSettings)
+    BackHandler(showArchived) { showArchived = false }
+    LaunchedEffect(showArchived, archivedCount) {
+        Overlay.fabBottom = 0.dp; Overlay.menu = false
+        Overlay.items = listOf(FabItem("✎", "New chat") { openNow("") },
+            if (!showArchived) FabItem("🗄", "Archived ($archivedCount)") { showArchived = true }
+            else FabItem("‹", "All chats") { showArchived = false },
+            FabItem("⚙", "Settings") { settingsNow() })
     }
     val st = rememberLazyListState()
     val (jelly, conn) = rememberJelly()
-    Box(Modifier.fillMaxSize()) {
-        Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().padding(16.dp)) {
-            Row(Modifier.fillMaxWidth().glass(RoundedCornerShape(28.dp)).padding(horizontal = 20.dp, vertical = 12.dp),
-                verticalAlignment = Alignment.CenterVertically) {
-                Text("Messages", Modifier.weight(1f), 26.sp, FontWeight.Bold)
-                Box(Modifier.size(40.dp).springClick(onSettings).glass(CircleShape), Alignment.Center) { Text("⚙", size = 20.sp) }
-                Spacer(Modifier.width(8.dp))
-                Box(Modifier.size(40.dp).springClick { onOpen("") }.glass(CircleShape), Alignment.Center) { Text("+", size = 24.sp) }
-            }
-            Spacer(Modifier.height(12.dp))
-            if (threads.isEmpty()) Box(Modifier.fillMaxSize(), Alignment.Center) { Text("No messages yet\nTap + to start", alpha = .6f) }
-            LazyColumn(Modifier.nestedScroll(conn), st, verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                itemsIndexed(threads, key = { _, t -> t.k }) { i, t ->
-                    val name = Contacts.name(ctx, t.addr) ?: t.addr
-                    Column(Modifier.fillMaxWidth()
-                        .animateItemPlacement(spring(Spring.DampingRatioMediumBouncy, Spring.StiffnessMediumLow))
-                        .jelly(jelly, i, st)
-                        .springClickLong({ sheet = Sheet(name, listOf(
-                            Act("Clear chat") { Store.clearChat(ctx, t.addr) },
-                            Act("Delete chat", true) { Store.deleteChat(ctx, t.addr) })) }) { onOpen(t.addr) }
-                        .glass(RoundedCornerShape(22.dp)).padding(16.dp)) {
-                        Row {
-                            Text(name, Modifier.weight(1f), 17.sp, FontWeight.SemiBold, maxLines = 1)
-                            if (t.last != null) Text(SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(t.last.date)), size = 12.sp, alpha = .6f)
-                        }
-                        Text(t.last?.body ?: "No messages", size = 14.sp, alpha = .7f, maxLines = 1)
+    Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().padding(16.dp)) {
+        Text(if (showArchived) "Archived" else "Messages",
+            Modifier.fillMaxWidth().glass(RoundedCornerShape(28.dp)).padding(horizontal = 22.dp, vertical = 16.dp), 26.sp, FontWeight.Bold)
+        Spacer(Modifier.height(12.dp))
+        if (threads.isEmpty()) Box(Modifier.fillMaxSize(), Alignment.Center) {
+            Text(if (showArchived) "No archived chats" else "No messages yet\nTap + to start", alpha = .6f)
+        }
+        LazyColumn(Modifier.nestedScroll(conn), st, contentPadding = PaddingValues(bottom = 100.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            itemsIndexed(threads, key = { _, t -> t.k }) { i, t ->
+                val name = Contacts.name(ctx, t.addr) ?: t.addr
+                val isArch = t.k in arch
+                Column(Modifier.fillMaxWidth()
+                    .animateItemPlacement(spring(Spring.DampingRatioMediumBouncy, Spring.StiffnessMediumLow))
+                    .jelly(jelly, i, st)
+                    .springClickLong({
+                        Overlay.sheet = Sheet(name, buildList {
+                            if (!isArch) add(Act(if (t.k in pins) "Unpin" else "Pin to top") { Store.togglePin(ctx, t.addr) })
+                            add(Act(if (isArch) "Unarchive" else "Archive") { Store.toggleArchive(ctx, t.addr) })
+                            add(Act("Clear chat") { Store.clearChat(ctx, t.addr) })
+                            add(Act("Delete chat", true) { Store.deleteChat(ctx, t.addr) })
+                        })
+                    }) { onOpen(t.addr) }
+                    .glass(RoundedCornerShape(22.dp)).padding(16.dp)) {
+                    Row {
+                        Text((if (t.k in pins) "📌 " else "") + name, Modifier.weight(1f), 17.sp, FontWeight.SemiBold, maxLines = 1)
+                        if (t.last != null) Text(SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(t.last.date)), size = 12.sp, alpha = .6f)
                     }
+                    Text(t.last?.body ?: "No messages", size = 14.sp, alpha = .7f, maxLines = 1)
                 }
             }
         }
-        SheetHost(sheet) { sheet = null }
     }
 }
 
@@ -310,7 +470,6 @@ fun Chat(initial: String, onBack: () -> Unit) {
     var picked by remember { mutableStateOf(initial.isNotEmpty()) }
     var ch by remember { mutableIntStateOf(if (initial.startsWith("@")) 1 else 0) } // 0 SMS, 1 Online (while choosing recipient)
     var text by remember { mutableStateOf("") }
-    var sheet by remember { mutableStateOf<Sheet?>(null) }
     val openedAt = remember { System.currentTimeMillis() }
     val st = rememberLazyListState()
     val (jelly, conn) = rememberJelly()
@@ -319,6 +478,25 @@ fun Chat(initial: String, onBack: () -> Unit) {
     }
     val sugg = remember(to, picked, ch, Store.tick) { if (!picked && ch == 0) Contacts.search(ctx, to.trim()) else emptyList() }
     val showRow = !picked && (if (ch == 1) to.isNotBlank() else to.count { it.isDigit() } >= 3)
+    val pinned = remember(Store.tick, to) { key(to) in Store.pinned(ctx) }
+    val archived = remember(Store.tick, to) { key(to) in Store.archived(ctx) }
+    val toNow by rememberUpdatedState(to)
+    val backNow by rememberUpdatedState(onBack)
+
+    LaunchedEffect(picked, ch, pinned, archived) {
+        Overlay.fabBottom = 74.dp; Overlay.menu = false
+        Overlay.items = if (!picked) listOf(
+            FabItem("⇄", if (ch == 0) "Use Online (username)" else "Use SMS (no internet)") { ch = 1 - ch })
+        else listOf(
+            FabItem("📌", if (pinned) "Unpin" else "Pin") { Store.togglePin(ctx, toNow) },
+            FabItem("🗄", if (archived) "Unarchive" else "Archive") { Store.toggleArchive(ctx, toNow); if (!archived) backNow() },
+            FabItem("🧹", "Clear chat") {
+                Overlay.sheet = Sheet("Remove all messages in this chat?", listOf(Act("Clear chat", true) { Store.clearChat(ctx, toNow) }))
+            },
+            FabItem("🗑", "Delete chat") {
+                Overlay.sheet = Sheet("Delete this chat?", listOf(Act("Delete chat", true) { Store.deleteChat(ctx, toNow); backNow() }))
+            })
+    }
 
     fun doSend() {
         if (text.isBlank() || to.isBlank()) return
@@ -329,63 +507,50 @@ fun Chat(initial: String, onBack: () -> Unit) {
         scope.launch { st.animateScrollToItem(0) }
     }
 
-    Box(Modifier.fillMaxSize()) {
-        Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().imePadding().padding(12.dp)) {
-            Row(Modifier.fillMaxWidth().glass(RoundedCornerShape(28.dp)).padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                Box(Modifier.size(40.dp).springClick(onBack), Alignment.Center) { Text("‹", size = 28.sp) }
-                if (!picked) GlassField(to, { to = it }, if (ch == 1) "Username" else "To: name or number", Modifier.weight(1f))
-                else {
-                    val title = Contacts.name(ctx, to) ?: to
-                    Text(title, Modifier.weight(1f).padding(start = 8.dp), 18.sp, FontWeight.SemiBold, maxLines = 1)
-                    Box(Modifier.size(40.dp).springClick {
-                        sheet = Sheet(title, listOf(
-                            Act("Clear chat") { Store.clearChat(ctx, to) },
-                            Act("Delete chat", true) { Store.deleteChat(ctx, to); onBack() }))
-                    }, Alignment.Center) { Text("⋮", size = 22.sp, weight = FontWeight.Bold) }
-                }
-            }
-            AnimatedVisibility(showRow || sugg.isNotEmpty(),
-                enter = expandVertically(spring(Spring.DampingRatioLowBouncy)) + fadeIn(), exit = shrinkVertically() + fadeOut()) {
-                Column(Modifier.fillMaxWidth().padding(top = 8.dp).glass(RoundedCornerShape(22.dp)).padding(6.dp)) {
-                    sugg.forEach { c ->
-                        Column(Modifier.fillMaxWidth().springClick { to = c.number; picked = true }.padding(12.dp)) {
-                            Text(c.name, size = 16.sp, weight = FontWeight.SemiBold)
-                            Text(c.number, size = 13.sp, alpha = .6f)
-                        }
-                    }
-                    if (showRow) Text(if (ch == 1) "Chat with @${Online.norm(to)}" else "Send to ${to.trim()}",
-                        Modifier.fillMaxWidth().springClick { if (ch == 1) to = "@" + Online.norm(to); picked = true }.padding(12.dp),
-                        15.sp, FontWeight.Medium)
-                }
-            }
-            LazyColumn(Modifier.weight(1f).nestedScroll(conn).padding(vertical = 8.dp), st, reverseLayout = true,
-                verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                itemsIndexed(msgs, key = { _, m -> m.id }) { i, m ->
-                    Bubble(m, m.id > openedAt, Modifier
-                        .animateItemPlacement(spring(Spring.DampingRatioMediumBouncy, Spring.StiffnessMediumLow))
-                        .jelly(jelly, i, st)) {
-                        sheet = Sheet("Message", listOf(
-                            Act("Copy") { ctx.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("message", m.body)) },
-                            Act("Delete message", true) { Store.deleteMsg(ctx, m.id) }))
+    Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().imePadding().padding(12.dp)) {
+        Row(Modifier.fillMaxWidth().glass(RoundedCornerShape(28.dp)).padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.size(42.dp).glassButton(CircleShape, onClick = onBack), Alignment.Center) { Text("‹", size = 28.sp) }
+            if (!picked) GlassField(to, { to = it }, if (ch == 1) "Username" else "To: name or number", Modifier.weight(1f).padding(start = 8.dp))
+            else Text((if (pinned) "📌 " else "") + (Contacts.name(ctx, to) ?: to), Modifier.weight(1f).padding(start = 10.dp), 18.sp, FontWeight.SemiBold, maxLines = 1)
+        }
+        AnimatedVisibility(showRow || sugg.isNotEmpty(),
+            enter = expandVertically(spring(Spring.DampingRatioLowBouncy)) + fadeIn(), exit = shrinkVertically() + fadeOut()) {
+            Column(Modifier.fillMaxWidth().padding(top = 8.dp).glass(RoundedCornerShape(22.dp)).padding(6.dp)) {
+                sugg.forEach { c ->
+                    Column(Modifier.fillMaxWidth().springClick { to = c.number; picked = true }.padding(12.dp)) {
+                        Text(c.name, size = 16.sp, weight = FontWeight.SemiBold)
+                        Text(c.number, size = 13.sp, alpha = .6f)
                     }
                 }
+                if (showRow) Text(if (ch == 1) "Chat with @${Online.norm(to)}" else "Send to ${to.trim()}",
+                    Modifier.fillMaxWidth().springClick { if (ch == 1) to = "@" + Online.norm(to); picked = true }.padding(12.dp),
+                    15.sp, FontWeight.Medium)
             }
-            if (!picked) Row(Modifier.padding(bottom = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf("SMS (no internet)", "Online (username)").forEachIndexed { i, n ->
-                    Text(n, Modifier.springClick { ch = i }
-                        .glass(RoundedCornerShape(16.dp), if (ch == i) Color(0xFF40C4FF) else null)
-                        .padding(horizontal = 14.dp, vertical = 7.dp), 13.sp, if (ch == i) FontWeight.Bold else FontWeight.Normal)
-                }
-            }
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                GlassField(text, { text = it }, "Message", Modifier.weight(1f))
-                Spacer(Modifier.width(8.dp))
-                Box(Modifier.size(48.dp).springClick { doSend() }.glass(CircleShape, Color(0xFF40C4FF)), Alignment.Center) {
-                    Text("↑", size = 22.sp, weight = FontWeight.Bold)
+        }
+        LazyColumn(Modifier.weight(1f).nestedScroll(conn).padding(vertical = 8.dp), st, reverseLayout = true,
+            verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            itemsIndexed(msgs, key = { _, m -> m.id }) { i, m ->
+                Bubble(m, m.id > openedAt, Modifier
+                    .animateItemPlacement(spring(Spring.DampingRatioMediumBouncy, Spring.StiffnessMediumLow))
+                    .jelly(jelly, i, st)) {
+                    val online = m.ch == 1 || m.address.startsWith("@")
+                    Overlay.sheet = Sheet("Message", buildList {
+                        add(Act("Copy") { ctx.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("message", m.body)) })
+                        if (online) {
+                            add(Act("Delete for me") { Store.deleteMsg(ctx, m.id) })
+                            add(Act("Delete for everyone", true) { Store.deleteForEveryone(ctx, m) })
+                        } else add(Act("Delete", true) { Store.deleteMsg(ctx, m.id) })
+                    })
                 }
             }
         }
-        SheetHost(sheet) { sheet = null }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            GlassField(text, { text = it }, "Message", Modifier.weight(1f))
+            Spacer(Modifier.width(8.dp))
+            Box(Modifier.size(50.dp).glassButton(CircleShape, Color(0xFF40C4FF)) { doSend() }, Alignment.Center) {
+                Text("↑", size = 22.sp, weight = FontWeight.Bold)
+            }
+        }
     }
 }
 
@@ -420,8 +585,7 @@ fun SettingsPanel(onClose: () -> Unit) {
             }
         }
     }
-    Box(Modifier.fillMaxSize().background(Color.Black.copy(.45f)).imePadding()
-        .pointerInput(Unit) { detectTapGestures { onClose() } }, Alignment.Center) {
+    Box(Modifier.fillMaxSize().imePadding().pointerInput(Unit) { detectTapGestures { onClose() } }, Alignment.Center) {
         Column(Modifier.statusBarsPadding().padding(24.dp).glass(RoundedCornerShape(30.dp))
             .pointerInput(Unit) { detectTapGestures { } }.padding(22.dp).verticalScroll(rememberScrollState())) {
             Text("Wallpaper", size = 22.sp, weight = FontWeight.Bold)

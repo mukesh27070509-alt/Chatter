@@ -62,6 +62,7 @@ class OnlineService : Service() {
 
     private fun handle(js: String) {
         val o = JSONObject(js)
+        if (o.optString("type") == "del") { Store.deleteFrom(this, o.getLong("id"), "@" + o.getString("from")); return }
         val from = "@" + o.getString("from"); val body = o.getString("body")
         if (Store.add(this, Msg(o.getLong("id"), from, body, o.optLong("ts", System.currentTimeMillis()), false, 1, 1)))
             notifyMsg(this, from, body)
