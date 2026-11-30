@@ -18,6 +18,6 @@ jobs:
         run: gradle assembleDebug --no-daemon
       - uses: actions/upload-artifact@v4
         with:
-          name: GlassSms-Android10-apk
+          name: Chatter-apk
           path: app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
